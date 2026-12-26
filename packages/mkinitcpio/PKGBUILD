@@ -1,0 +1,14 @@
+pkgname=mkinitcpio
+pkgver=37
+pkgrel=1
+pkgdesc="Modular initramfs image creation utility"
+arch=('any')
+url="https://gitlab.archlinux.org/archlinux/mkinitcpio"
+license=('GPL')
+depends=('bash' 'coreutils' 'kmod' 'util-linux' 'gzip')
+optdepends=('xz: Use lzma or xz compression for initramfs image')
+source=()
+sha256sums=()
+package() {
+    true
+}
