@@ -1,0 +1,13 @@
+pkgname=grub
+pkgver=2.12
+pkgrel=1
+pkgdesc="GNU GRUB bootloader"
+arch=('x86_64')
+url="https://www.gnu.org/software/grub/"
+license=('GPL3')
+depends=('device-mapper' 'freetype2' 'fuse2' 'gettext' 'gnulib' 'xz')
+source=()
+sha256sums=()
+package() {
+    true
+}
