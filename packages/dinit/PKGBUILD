@@ -1,0 +1,13 @@
+pkgname=dinit
+pkgver=0.25.0
+pkgrel=1
+pkgdesc="dinit init system"
+arch=('x86_64')
+url="https://gitlab.com/davidedmundson/dinit"
+license=('BSD')
+depends=('glibc')
+source=()
+sha256sums=()
+package() {
+    true
+}
