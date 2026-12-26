@@ -1,0 +1,15 @@
+pkgname=blackarts-keyring
+pkgver=20240319
+pkgrel=1
+pkgdesc="Blackarts Linux GPG keyring and trusted keys"
+arch=('any')
+url="https://github.com/gt-ayush/blackarts-packages"
+license=('GPL')
+install=blackarts-keyring.install
+source=("blackarts.gpg" "blackarts-trusted")
+sha256sums=('SKIP' 'SKIP')
+package() {
+    install -dm755 "${pkgdir}/usr/share/pacman/keyrings/"
+    install -m644 "${srcdir}/blackarts.gpg" "${pkgdir}/usr/share/pacman/keyrings/blackarts.gpg"
+    install -m644 "${srcdir}/blackarts-trusted" "${pkgdir}/usr/share/pacman/keyrings/blackarts-trusted"
+}
