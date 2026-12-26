@@ -1,0 +1,13 @@
+pkgname=NetworkManager
+pkgver=1.48.0
+pkgrel=1
+pkgdesc="Network connection manager"
+arch=('x86_64')
+url="https://gitlab.freedesktop.org/NetworkManager/NetworkManager"
+license=('GPL2' 'LGPL2.1')
+depends=('libnm' 'dbus' 'systemd')
+source=()
+sha256sums=()
+package() {
+    true
+}
