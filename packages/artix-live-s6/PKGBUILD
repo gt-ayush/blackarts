@@ -1,0 +1,13 @@
+pkgname=artix-live-s6
+pkgver=20240319
+pkgrel=1
+pkgdesc="Artix Linux live s6 support"
+arch=('any')
+url="https://gitea.artixlinux.org/artix/artix-live"
+license=('GPL')
+depends=('artix-live' 's6')
+source=()
+sha256sums=()
+package() {
+    true
+}
