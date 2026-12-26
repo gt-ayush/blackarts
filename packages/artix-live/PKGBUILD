@@ -1,0 +1,13 @@
+pkgname=artix-live
+pkgver=20240319
+pkgrel=1
+pkgdesc="Artix Linux live system tools"
+arch=('x86_64')
+url="https://gitea.artixlinux.org/artix/artix-live"
+license=('GPL')
+depends=('bash' 'coreutils')
+source=()
+sha256sums=()
+package() {
+    true
+}
