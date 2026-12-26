@@ -1,0 +1,26 @@
+# Build artifacts
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+*.pkg.tar.xz
+*.buildinfo
+
+# Build directories
+pkg/
+src/
+src/*
+*.tar.*
+
+# GitHub release artifacts
+*.db.tar.gz
+*.db.tar.gz.sig
+*.files.tar.gz
+*.files.tar.gz.sig
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local cache
+.cache/
+__pycache__/
+*.pyc
