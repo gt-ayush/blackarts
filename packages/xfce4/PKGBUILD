@@ -1,0 +1,13 @@
+pkgname=xfce4
+pkgver=4.18
+pkgrel=1
+pkgdesc="Xfce desktop environment"
+arch=('x86_64')
+url="https://www.xfce.org/"
+license=('GPL2' 'LGPL2.1')
+depends=('gtk3' 'libxfce4ui' 'xfce4-panel' 'xfce4-session' 'thunar' 'xfwm4')
+source=()
+sha256sums=()
+package() {
+    true
+}
