@@ -66,7 +66,10 @@ jobs:
       - name: Publish to GitHub Release 'rolling'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
+          git config --global --add safe.directory "$PWD" 2>/dev/null || true
+
           ASSETS=(
             *.pkg.tar.zst
             blackarts.db
@@ -79,12 +82,14 @@ jobs:
             blackarts.files.tar.gz.sig
           )
 
-          if gh release view rolling >/dev/null 2>&1; then
+          if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
             echo "Updating existing 'rolling' release..."
-            gh release upload rolling "${ASSETS[@]}" --clobber
+            gh release upload rolling "${ASSETS[@]}" -R "$REPO" --clobber
           else
             echo "Creating new 'rolling' release..."
             gh release create rolling "${ASSETS[@]}" \
+              -R "$REPO" \
+              --target main \
               --title "Blackarts Rolling Repository" \
               --notes "Rolling package repository for Blackarts Linux. Updated automatically via GitHub Actions."
           fi
