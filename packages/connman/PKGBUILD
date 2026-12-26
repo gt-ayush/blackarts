@@ -1,0 +1,13 @@
+pkgname=connman
+pkgver=1.42
+pkgrel=1
+pkgdesc="Connection manager"
+arch=('x86_64')
+url="https://git.kernel.org/pub/scm/network/connman/connman.git"
+license=('GPL2')
+depends=('glibc' 'iptables')
+source=()
+sha256sums=()
+package() {
+    true
+}
