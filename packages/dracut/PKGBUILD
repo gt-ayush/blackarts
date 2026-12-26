@@ -1,0 +1,13 @@
+pkgname=dracut
+pkgver=064
+pkgrel=1
+pkgdesc="Initramfs generator"
+arch=('any')
+url="https://dracut.wiki.kernel.org"
+license=('GPL')
+depends=('bash' 'coreutils' 'kmod' 'util-linux' 'systemd')
+source=()
+sha256sums=()
+package() {
+    true
+}
