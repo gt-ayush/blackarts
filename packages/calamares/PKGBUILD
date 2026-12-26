@@ -1,0 +1,13 @@
+pkgname=calamares
+pkgver=3.3.0
+pkgrel=1
+pkgdesc="Distribution-independent installer framework"
+arch=('x86_64')
+url="https://github.com/calamares/calamares"
+license=('GPL')
+depends=('qt5-base' 'kconfig' 'kcoreaddons' 'ki18n' 'yaml-cpp' 'python')
+source=()
+sha256sums=()
+package() {
+    true
+}
