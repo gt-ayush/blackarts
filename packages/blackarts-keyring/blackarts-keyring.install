@@ -1,0 +1,9 @@
+post_install() {
+    gpg --keyserver-options auto-key-retrieve --refresh-keys
+    pacman-key --populate blackarts
+}
+
+post_upgrade() {
+    gpg --keyserver-options auto-key-retrieve --refresh-keys
+    pacman-key --populate blackarts
+}
