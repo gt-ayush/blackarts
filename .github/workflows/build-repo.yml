@@ -32,13 +32,19 @@ jobs:
 
       - name: Build all packages
         run: |
-          cd packages
-          for pkgdir in */; do
-            echo "Building $pkgdir..."
-            (cd "$pkgdir" && makepkg -s --noconfirm) || echo "Failed: $pkgdir"
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+          chown -R builder:builder .
+
+          for pkgdir in packages/*/; do
+            [ -f "${pkgdir}PKGBUILD" ] || continue
+            echo "Building ${pkgdir}..."
+            su - builder -c "cd '${PWD}/${pkgdir}' && makepkg -s --noconfirm --noprogressbar"
           done
-          # Move all built packages to root
-          find . -name "*.pkg.tar.zst" -exec mv {} . \;
+
+          # Move all built packages to the repo root
+          find packages -name "*.pkg.tar.zst" -exec mv {} . \;
+          ls -la *.pkg.tar.zst
 
       - name: Create signed repository database
         env:
@@ -48,31 +54,32 @@ jobs:
           cp blackarts.db.tar.gz blackarts.db
           cp blackarts.db.tar.gz.sig blackarts.db.sig
           cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
-          cp blackarts-rolling.files.tar.gz.sig blackarts-rolling.files.sig 2>/dev/null || true
+          cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
           echo "Repository database created:"
-          ls -la blackarts.db.tar.gz blackarts.db blackarts.db.sig
+          ls -la blackarts.db* blackarts.files*
 
       - name: Publish to GitHub Release 'rolling'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          ASSETS=(
+            *.pkg.tar.zst
+            blackarts.db
+            blackarts.db.sig
+            blackarts.db.tar.gz
+            blackarts.db.tar.gz.sig
+            blackarts.files
+            blackarts.files.sig
+            blackarts.files.tar.gz
+            blackarts.files.tar.gz.sig
+          )
+
           if gh release view rolling >/dev/null 2>&1; then
             echo "Updating existing 'rolling' release..."
-            gh release upload rolling \
-              *.pkg.tar.zst \
-              blackarts.db.tar.gz \
-              blackarts.db.tar.gz.sig \
-              blackarts.files.tar.gz \
-              blackarts.files.tar.gz.sig \
-              --clobber
+            gh release upload rolling "${ASSETS[@]}" --clobber
           else
             echo "Creating new 'rolling' release..."
-            gh release create rolling \
-              *.pkg.tar.zst \
-              blackarts.db.tar.gz \
-              blackarts.db.tar.gz.sig \
-              blackarts.files.tar.gz \
-              blackarts.files.tar.gz.sig \
+            gh release create rolling "${ASSETS[@]}" \
               --title "Blackarts Rolling Repository" \
               --notes "Rolling package repository for Blackarts Linux. Updated automatically via GitHub Actions."
           fi
