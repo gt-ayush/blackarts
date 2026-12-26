@@ -1,0 +1,13 @@
+pkgname=dosfstools
+pkgver=4.2
+pkgrel=2
+pkgdesc="DOS filesystem utilities"
+arch=('x86_64')
+url="https://github.com/dosfstools/dosfstools"
+license=('GPL3')
+depends=('glibc')
+source=()
+sha256sums=()
+package() {
+    true
+}
