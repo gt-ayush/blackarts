@@ -1,0 +1,13 @@
+pkgname=plasma
+pkgver=5.27.10
+pkgrel=1
+pkgdesc="KDE Plasma desktop environment"
+arch=('x86_64')
+url="https://kde.org/plasma-desktop"
+license=('GPL2' 'LGPL2.1')
+depends=('qt5-base' 'kconfig' 'kcoreaddons' 'ki18n' 'plasma-framework')
+source=()
+sha256sums=()
+package() {
+    true
+}
