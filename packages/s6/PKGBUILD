@@ -1,0 +1,13 @@
+pkgname=s6
+pkgver=2.13.0.2
+pkgrel=1
+pkgdesc="s6 init system"
+arch=('x86_64')
+url="https://skarnet.org/software/s6/"
+license=('ISC')
+depends=('skalibs' 'execline')
+source=()
+sha256sums=()
+package() {
+    true
+}
