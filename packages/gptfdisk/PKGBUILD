@@ -1,0 +1,13 @@
+pkgname=gptfdisk
+pkgver=1.0.9
+pkgrel=1
+pkgdesc="Text-mode partitioning tools for GPT disks"
+arch=('x86_64')
+url="https://gptfdisk.sourceforge.io/"
+license=('GPL2')
+depends=('gcc-libs' 'popt' 'util-linux')
+source=()
+sha256sums=()
+package() {
+    true
+}
