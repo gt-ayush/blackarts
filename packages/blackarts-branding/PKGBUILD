@@ -1,0 +1,13 @@
+pkgname=blackarts-branding
+pkgver=20240319
+pkgrel=1
+pkgdesc="Blackarts branding collection"
+arch=('any')
+url="https://github.com/gt-ayush/blackarts-packages"
+license=('GPL')
+depends=('blackarts-dark-theme' 'blackarts-sddm-theme')
+source=()
+sha256sums=()
+package() {
+    true
+}
