@@ -1,0 +1,13 @@
+pkgname=iwd
+pkgver=2.9
+pkgrel=1
+pkgdesc="Wi-Fi daemon"
+arch=('x86_64')
+url="https://git.kernel.org/pub/scm/network/iwd/iwd.git"
+license=('LGPL2.1')
+depends=('glibc')
+source=()
+sha256sums=()
+package() {
+    true
+}
