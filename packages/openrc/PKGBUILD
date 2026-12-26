@@ -1,0 +1,13 @@
+pkgname=openrc
+pkgver=0.53.1
+pkgrel=1
+pkgdesc="OpenRC init system"
+arch=('x86_64')
+url="https://wiki.gentoo.org/wiki/OpenRC"
+license=('GPL2')
+depends=('bash' 'coreutils' 'inetutils' 'sysfsutils')
+source=()
+sha256sums=()
+package() {
+    true
+}
