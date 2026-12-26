@@ -1,0 +1,13 @@
+pkgname=artix-live-runit
+pkgver=20240319
+pkgrel=1
+pkgdesc="Artix Linux live runit support"
+arch=('any')
+url="https://gitea.artixlinux.org/artix/artix-live"
+license=('GPL')
+depends=('artix-live' 'runit')
+source=()
+sha256sums=()
+package() {
+    true
+}
