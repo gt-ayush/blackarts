@@ -1,0 +1,78 @@
+name: Build & Publish Blackarts Package Repository
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: artixlinux/artixlinux:base-devel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          pacman -Sy --noconfirm --needed base-devel git sudo gnupg tar zstd github-cli
+
+      - name: Import GPG signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+        run: |
+          mkdir -p /root/.gnupg && chmod 700 /root/.gnupg
+          echo "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          echo "${GPG_FINGERPRINT}:6:" | gpg --batch --import-ownertrust
+
+      - name: Build all packages
+        run: |
+          cd packages
+          for pkgdir in */; do
+            echo "Building $pkgdir..."
+            (cd "$pkgdir" && makepkg -s --noconfirm) || echo "Failed: $pkgdir"
+          done
+          # Move all built packages to root
+          find . -name "*.pkg.tar.zst" -exec mv {} . \;
+
+      - name: Create signed repository database
+        env:
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+        run: |
+          repo-add --sign --key "${GPG_FINGERPRINT}" blackarts.db.tar.gz *.pkg.tar.zst
+          cp blackarts.db.tar.gz blackarts.db
+          cp blackarts.db.tar.gz.sig blackarts.db.sig
+          cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
+          cp blackarts-rolling.files.tar.gz.sig blackarts-rolling.files.sig 2>/dev/null || true
+          echo "Repository database created:"
+          ls -la blackarts.db.tar.gz blackarts.db blackarts.db.sig
+
+      - name: Publish to GitHub Release 'rolling'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view rolling >/dev/null 2>&1; then
+            echo "Updating existing 'rolling' release..."
+            gh release upload rolling \
+              *.pkg.tar.zst \
+              blackarts.db.tar.gz \
+              blackarts.db.tar.gz.sig \
+              blackarts.files.tar.gz \
+              blackarts.files.tar.gz.sig \
+              --clobber
+          else
+            echo "Creating new 'rolling' release..."
+            gh release create rolling \
+              *.pkg.tar.zst \
+              blackarts.db.tar.gz \
+              blackarts.db.tar.gz.sig \
+              blackarts.files.tar.gz \
+              blackarts.files.tar.gz.sig \
+              --title "Blackarts Rolling Repository" \
+              --notes "Rolling package repository for Blackarts Linux. Updated automatically via GitHub Actions."
+          fi
