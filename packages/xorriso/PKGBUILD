@@ -1,0 +1,13 @@
+pkgname=xorriso
+pkgver=1.5.4
+pkgrel=1
+pkgdesc="ISO 9660 filesystem manipulation tool"
+arch=('x86_64')
+url="https://www.gnu.org/software/xorriso/"
+license=('GPL3')
+depends=('libburn' 'libisoburn' 'libisofs')
+source=()
+sha256sums=()
+package() {
+    true
+}
