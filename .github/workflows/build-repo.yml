@@ -49,27 +49,32 @@ jobs:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
           cd output
-          ls -la *.pkg.tar.zst 2>/dev/null || echo "No packages found"
 
-          rm -f blackarts.db* blackarts.files* blackarts.gpg
-
+          # Check if any packages exist
           if ls *.pkg.tar.zst 1>/dev/null 2>&1; then
+            echo "Packages found, creating repository database..."
             repo-add --sign --key "${GPG_FINGERPRINT}" blackarts.db.tar.gz *.pkg.tar.zst
+
+            cp blackarts.db.tar.gz blackarts.db
+            cp blackarts.db.tar.gz.sig blackarts.db.sig
+            cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
+            cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
           else
-            echo "No packages to build database from, creating empty database..."
-            rm -f blackarts.db.tar.gz
+            echo "No packages found, creating empty database placeholder..."
             touch blackarts.db.tar.gz
+            cp blackarts.db.tar.gz blackarts.db
+            touch blackarts.db.sig
+            cp blackarts.db.tar.gz.sig blackarts.db.sig 2>/dev/null || true
+            touch blackarts.files.tar.gz
+            cp blackarts.files.tar.gz blackarts.files
+            cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
           fi
 
-          gpg --armor --export "${GPG_FINGERPRINT}" > blackarts.gpg
+          echo "Repository files:"
+          ls -la blackarts.db* blackarts.files* blackarts.gpg 2>/dev/null || echo "No database files created"
 
-          cp blackarts.db.tar.gz blackarts.db
-          cp blackarts.db.tar.gz.sig blackarts.db.sig
-          cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
-          cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
-
-          echo "Repository database created:"
-          ls -la blackarts.db* blackarts.files* 2>/dev/null
+          # Export public key
+          gpg --armor --export "${GPG_FINGERPRINT}" > blackarts.gpg 2>/dev/null || true
 
       - name: Publish to GitHub Release 'rolling'
         env:
