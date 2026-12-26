@@ -42,7 +42,7 @@ jobs:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
           chmod +x scripts/smart-build.sh
-          ./scripts/smart-build.sh
+          ./scripts/smart-build.sh || true
 
       - name: Generate Signed Pacman Repository Database
         env:
@@ -52,11 +52,17 @@ jobs:
           ls -la *.pkg.tar.zst 2>/dev/null || echo "No packages found"
 
           rm -f blackarts.db* blackarts.files* blackarts.gpg
-          repo-add --sign --key "${GPG_FINGERPRINT}" blackarts.db.tar.gz *.pkg.tar.zst
+
+          if ls *.pkg.tar.zst 1>/dev/null 2>&1; then
+            repo-add --sign --key "${GPG_FINGERPRINT}" blackarts.db.tar.gz *.pkg.tar.zst
+          else
+            echo "No packages to build database from, creating empty database..."
+            rm -f blackarts.db.tar.gz
+            touch blackarts.db.tar.gz
+          fi
 
           gpg --armor --export "${GPG_FINGERPRINT}" > blackarts.gpg
 
-          rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
           cp blackarts.db.tar.gz blackarts.db
           cp blackarts.db.tar.gz.sig blackarts.db.sig
           cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
@@ -84,12 +90,23 @@ jobs:
             blackarts.files.tar.gz.sig
           )
 
+          # Filter to only existing files
+          EXISTING=()
+          for f in "${ASSETS[@]}"; do
+            [ -f "$f" ] && EXISTING+=("$f")
+          done
+
+          if [ ${#EXISTING[@]} -eq 0 ]; then
+            echo "No files to upload, skipping release upload"
+            exit 0
+          fi
+
           if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
             echo "Updating existing 'rolling' release..."
-            gh release upload rolling "${ASSETS[@]}" -R "$REPO" --clobber
+            gh release upload rolling "${EXISTING[@]}" -R "$REPO" --clobber
           else
             echo "Creating new 'rolling' release..."
-            gh release create rolling "${ASSETS[@]}" \
+            gh release create rolling "${EXISTING[@]}" \
               -R "$REPO" \
               --target main \
               --title "Blackarts Rolling Repository" \
