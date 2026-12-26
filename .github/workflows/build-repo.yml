@@ -51,10 +51,15 @@ jobs:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
           repo-add --sign --key "${GPG_FINGERPRINT}" blackarts.db.tar.gz *.pkg.tar.zst
-          cp blackarts.db.tar.gz blackarts.db
-          cp blackarts.db.tar.gz.sig blackarts.db.sig
-          cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
-          cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
+
+          for f in blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig; do
+            src="${f/blackarts.db/blackarts.db.tar.gz}"
+            src="${src/blackarts.files/blackarts.files.tar.gz}"
+            [ -e "$src" ] || continue
+            rm -f "$f"
+            cp "$src" "$f"
+          done
+
           echo "Repository database created:"
           ls -la blackarts.db* blackarts.files*
 
