@@ -1,0 +1,13 @@
+pkgname=runit
+pkgver=0.9
+pkgrel=1
+pkgdesc="runit init system"
+arch=('x86_64')
+url="https://smarden.org/runit/"
+license=('BSD')
+depends=('glibc')
+source=()
+sha256sums=()
+package() {
+    true
+}
