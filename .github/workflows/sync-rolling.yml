@@ -27,7 +27,7 @@ jobs:
           set -euo pipefail
           pacman -Syu --noconfirm --needed gnupg tar zstd unzip curl jq github-cli
 
-      - name: Find new prebuilt packages and check local artifact
+      - name: Check external releases, local artifact, and current rolling state
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -35,11 +35,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work
-          : > work/new-packages.txt
+          : > work/external-packages.txt
+          : > work/rolling-assets.txt
 
-          rolling_assets="$(gh release view rolling -R "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)"
-          echo "Existing rolling assets:"
-          printf '  %s\n' ${rolling_assets:-<none>}
+          if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
+            gh release view rolling -R "$REPO" --json assets --jq '.assets[].name' > work/rolling-assets.txt
+          fi
 
           if [ -f external.repos ]; then
             while IFS= read -r repo_url || [ -n "$repo_url" ]; do
@@ -53,18 +54,12 @@ jobs:
               repo_path="${repo_path%.git}"
 
               pairs="$(gh api "repos/${repo_path}/releases" --paginate --jq '.[] | select(.draft == false) | .tag_name as $t | .assets[]? | "\($t)\t\(.name)"' 2>/dev/null || true)"
-              echo "Release assets in ${repo_path}:"
-              printf '  %s\n' ${pairs:-<none>}
-
               while IFS=$'\t' read -r tag asset; do
                 [ -n "$asset" ] || continue
                 case "$asset" in
                   *.pkg.tar.zst)
                     case "$asset" in *-debug-*.pkg.tar.zst) continue ;; esac
-                    if ! grep -qxF -- "$asset" <<< "$rolling_assets"; then
-                      printf '%s\t%s\t%s\n' "$repo_path" "$tag" "$asset" >> work/new-packages.txt
-                      echo "::notice::New package: $asset ($repo_path @ $tag)"
-                    fi
+                    printf '%s\t%s\t%s\n' "$repo_path" "$tag" "$asset" >> work/external-packages.txt
                     ;;
                 esac
               done <<< "$pairs"
@@ -73,75 +68,44 @@ jobs:
 
           artifact_id="$(gh api "repos/${REPO}/actions/artifacts?name=local-packages&per_page=1" \
             --jq '.artifacts[0].id // empty' 2>/dev/null || true)"
+          echo "artifact_id=${artifact_id}" >> "$GITHUB_OUTPUT"
 
-          has_artifact=false
-          if [ -n "$artifact_id" ]; then
-            echo "Found local-packages artifact id=${artifact_id}"
-            echo "artifact_id=${artifact_id}" >> "$GITHUB_OUTPUT"
-            has_artifact=true
-          fi
-
-          has_new=false
-          if [ -s work/new-packages.txt ] || [ "$has_artifact" = "true" ]; then
-            has_new=true
-          fi
-
-          echo "has_new=${has_new}" >> "$GITHUB_OUTPUT"
-
-      - name: Download existing release packages, new external packages, and local artifact
-        if: steps.check.outputs.has_new == 'true'
+      - name: Stage candidates, prune older versions, and detect changes
+        id: plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           ARTIFACT_ID: ${{ steps.check.outputs.artifact_id }}
         run: |
           set -euo pipefail
-          mkdir -p output
+          mkdir -p output work
 
-          gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst' --dir output --clobber 2>/dev/null || true
-          gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst.sig' --dir output --clobber 2>/dev/null || true
+          # Pull existing packages/sigs from rolling so vercmp sees current versions
+          if [ -s work/rolling-assets.txt ]; then
+            gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst' --dir output --clobber 2>/dev/null || true
+            gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst.sig' --dir output --clobber 2>/dev/null || true
+          fi
 
-          downloaded=0
+          # Download external packages (and their .sig if present)
           while IFS=$'\t' read -r repo_path tag asset; do
             [ -n "$asset" ] || continue
-            echo "[download] ${repo_path} tag=${tag} asset=${asset}"
             if gh release download "$tag" -R "$repo_path" --pattern "$asset" --dir output --clobber; then
               gh release download "$tag" -R "$repo_path" --pattern "${asset}.sig" --dir output --clobber 2>/dev/null || true
-              downloaded=$((downloaded + 1))
             else
               echo "::warning::Failed to download $asset from $repo_path ($tag)"
             fi
-          done < work/new-packages.txt
+          done < work/external-packages.txt
 
+          # Download latest local-packages artifact if present
           if [ -n "${ARTIFACT_ID:-}" ]; then
-            echo "[artifact] Downloading local-packages id=${ARTIFACT_ID}"
             gh api "repos/${REPO}/actions/artifacts/${ARTIFACT_ID}/zip" > work/local-packages.zip
             unzip -qo work/local-packages.zip -d output/
-            downloaded=$((downloaded + 1))
           fi
-
-          shopt -s nullglob
-          pkgs=(output/*.pkg.tar.zst)
-          if [ "$downloaded" -eq 0 ] && [ ${#pkgs[@]} -eq 0 ]; then
-            echo "::error::No packages available in output/."
-            exit 1
-          fi
-
-      - name: Prune older versions, sign packages, and rebuild DB
-        if: steps.check.outputs.has_new == 'true'
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
-          GNUPGHOME: /root/.gnupg
-        run: |
-          set -euo pipefail
-          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
-          printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
-          printf '%s:6:\n' "$GPG_FINGERPRINT" | gpg --batch --import-ownertrust
 
           cd output
           shopt -s nullglob
 
+          # Keep only the newest version per pkgname using vercmp
           declare -A latest_pkg
           for pkg in *.pkg.tar.zst; do
             base="${pkg%.pkg.tar.zst}"
@@ -172,20 +136,69 @@ jobs:
           for pkg in *.pkg.tar.zst; do
             pkgname="$(echo "$pkg" | sed -E 's/-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$//')"
             if [ "${latest_pkg[$pkgname]:-}" != "$pkg" ]; then
-              echo "[prune] Removing older package: $pkg"
+              echo "[prune] Dropping older local candidate: $pkg"
               rm -f "$pkg" "${pkg}.sig"
             fi
           done
 
-          rm -f blackarts.db blackarts.db.sig blackarts.db.tar.gz blackarts.db.tar.gz.sig \
-                blackarts.files blackarts.files.sig blackarts.files.tar.gz blackarts.files.tar.gz.sig
+          # Compute desired package/sig names vs current rolling release assets
+          : > ../work/desired-pkgs.txt
+          for pkg in *.pkg.tar.zst; do
+            printf '%s\n' "$pkg" >> ../work/desired-pkgs.txt
+            [ -f "${pkg}.sig" ] && printf '%s.sig\n' "$pkg" >> ../work/desired-pkgs.txt
+          done
+          sort -u -o ../work/desired-pkgs.txt ../work/desired-pkgs.txt
 
+          grep -E '\.pkg\.tar\.zst(\.sig)?$' ../work/rolling-assets.txt | sort -u > ../work/current-pkgs.txt || true
+
+          comm -23 ../work/desired-pkgs.txt ../work/current-pkgs.txt > ../work/to-upload.txt
+          comm -13 ../work/desired-pkgs.txt ../work/current-pkgs.txt > ../work/to-delete.txt
+
+          required_db=(
+            blackarts.db blackarts.db.sig
+            blackarts.db.tar.gz blackarts.db.tar.gz.sig
+            blackarts.files blackarts.files.sig
+            blackarts.files.tar.gz blackarts.files.tar.gz.sig
+          )
+          missing_db=false
+          for f in "${required_db[@]}"; do
+            grep -qxF -- "$f" ../work/rolling-assets.txt || { missing_db=true; break; }
+          done
+
+          changed=false
+          if [ -s ../work/to-upload.txt ] || [ -s ../work/to-delete.txt ] || [ "$missing_db" = "true" ]; then
+            changed=true
+          fi
+
+          echo "Packages to upload:"
+          cat ../work/to-upload.txt || true
+          echo "Packages to delete:"
+          cat ../work/to-delete.txt || true
+          echo "changed=${changed}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign new packages and rebuild DB only when changed
+        if: steps.plan.outputs.changed == 'true'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+          GNUPGHOME: /root/.gnupg
+        run: |
+          set -euo pipefail
+          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+          printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          printf '%s:6:\n' "$GPG_FINGERPRINT" | gpg --batch --import-ownertrust
+
+          cd output
+          shopt -s nullglob
           pkgs=(*.pkg.tar.zst)
           [ ${#pkgs[@]} -gt 0 ] || { echo "::error::No .pkg.tar.zst files left in output/"; exit 1; }
 
           for pkg in "${pkgs[@]}"; do
             [ -f "${pkg}.sig" ] || gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
           done
+
+          rm -f blackarts.db blackarts.db.sig blackarts.db.tar.gz blackarts.db.tar.gz.sig \
+                blackarts.files blackarts.files.sig blackarts.files.tar.gz blackarts.files.tar.gz.sig
 
           repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
 
@@ -205,45 +218,45 @@ jobs:
             fi
           done
 
-      - name: Prune stale release assets and upload to rolling
-        if: steps.check.outputs.has_new == 'true'
+      - name: Apply delta to rolling release
+        if: steps.plan.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           cd output
-          shopt -s nullglob
 
           if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
-            existing_pkgs="$(gh release view rolling -R "$REPO" --json assets \
-              --jq '.assets[].name | select(endswith(".pkg.tar.zst") or endswith(".pkg.tar.zst.sig"))')"
-
             while IFS= read -r old_asset; do
               [ -n "$old_asset" ] || continue
-              if [ ! -e "$old_asset" ]; then
-                echo "[release-prune] Deleting stale asset: $old_asset"
-                gh release delete-asset rolling "$old_asset" -R "$REPO" --yes
-              fi
-            done <<< "$existing_pkgs"
-          fi
+              echo "[delete] $old_asset"
+              gh release delete-asset rolling "$old_asset" -R "$REPO" --yes
+            done < ../work/to-delete.txt
 
-          assets=(
-            *.pkg.tar.zst
-            *.pkg.tar.zst.sig
-            blackarts.db
-            blackarts.db.sig
-            blackarts.db.tar.gz
-            blackarts.db.tar.gz.sig
-            blackarts.files
-            blackarts.files.sig
-            blackarts.files.tar.gz
-            blackarts.files.tar.gz.sig
-          )
+            upload_list=()
+            while IFS= read -r new_asset; do
+              [ -n "$new_asset" ] || continue
+              [ -e "$new_asset" ] && upload_list+=("$new_asset")
+            done < ../work/to-upload.txt
 
-          if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
-            gh release upload rolling "${assets[@]}" -R "$REPO" --clobber
+            db_list=(
+              blackarts.db blackarts.db.sig
+              blackarts.db.tar.gz blackarts.db.tar.gz.sig
+              blackarts.files blackarts.files.sig
+              blackarts.files.tar.gz blackarts.files.tar.gz.sig
+            )
+            for f in "${db_list[@]}"; do
+              [ -e "$f" ] && upload_list+=("$f")
+            done
+
+            if [ ${#upload_list[@]} -gt 0 ]; then
+              echo "[upload] ${upload_list[*]}"
+              gh release upload rolling "${upload_list[@]}" -R "$REPO" --clobber
+            fi
           else
+            shopt -s nullglob
+            assets=(*.pkg.tar.zst *.pkg.tar.zst.sig blackarts.db* blackarts.files*)
             gh release create rolling "${assets[@]}" \
               -R "$REPO" \
               --target "${{ github.ref_name }}" \
