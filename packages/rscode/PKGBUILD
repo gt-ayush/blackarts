@@ -1,0 +1,21 @@
+# Maintainer: Ayush Kumar Gupta <guptaayush12347@gmail.com>
+pkgname=rscode
+pkgver=1.151.0.6
+pkgrel=1
+pkgdesc="Visual Studio Code rebuilt in Rust (GPUI port)"
+arch=('x86_64')
+url="https://github.com/rokartur/rscode"
+license=('Apache-2.0')
+depends=('gtk3' 'webkit2gtk-4.1' 'openssl' 'xdg-utils')
+source=(
+  "rscode-${pkgver}-x86_64.tar.gz::https://github.com/rokartur/rscode/releases/download/v${pkgver}/RSCode-${pkgver}-linux-x64.tar.gz"
+)
+sha256sums=('SKIP')
+
+package() {
+  install -dm755 "${pkgdir}/opt/rscode"
+  install -dm755 "${pkgdir}/usr/bin"
+  cp -a "${srcdir}/." "${pkgdir}/opt/rscode/"
+  rm -f "${pkgdir}/opt/rscode/rscode-${pkgver}-x86_64.tar.gz"
+  ln -s /opt/rscode/rscode "${pkgdir}/usr/bin/rscode"
+}
