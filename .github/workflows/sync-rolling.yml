@@ -20,7 +20,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pacman -Sy --noconfirm --needed gnupg tar zstd github-cli curl
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed gnupg tar zstd github-cli curl
 
       - name: Check component repos for new package versions
         id: check
@@ -33,21 +34,23 @@ jobs:
           : > work/new-packages.txt
 
           # Asset names already published in the rolling release
-          rolling_assets="$(gh release view rolling --jq '.assets[].name' 2>/dev/null || true)"
+          rolling_assets="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/rolling" --jq '.[].assets[]?.name' 2>/dev/null || gh release view rolling -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' 2>/dev/null || true)"
 
           while IFS= read -r repo_url; do
+            repo_url="${repo_url%"${repo_url##*[![:space:]]}"}"
             [ -n "$repo_url" ] || continue
-            # https://github.com/gt-ayush/blackarts-branding.git -> gt-ayush/blackarts-branding
+            case "$repo_url" in '#'* ) continue ;; esac
+
             repo_path="${repo_url#https://github.com/}"
             repo_path="${repo_path%.git}"
 
-            assets="$(gh release view "$repo_path" --jq '.assets[].name' 2>/dev/null || true)"
+            assets="$(gh api "repos/${repo_path}/releases" --paginate --jq '.[].assets[].name' 2>/dev/null || true)"
 
             while IFS= read -r asset; do
               [ -n "$asset" ] || continue
               case "$asset" in
                 *.pkg.tar.zst)
-                  # Only consider packages not already in the rolling release
+                  case "$asset" in *-debug-*.pkg.tar.zst) continue ;; esac
                   if ! grep -qx -- "$asset" <<< "$rolling_assets"; then
                     printf '%s\t%s\n' "$repo_path" "$asset" >> work/new-packages.txt
                     echo "::notice::New package version: $asset (from $repo_path)"
@@ -74,18 +77,13 @@ jobs:
 
           mkdir -p output
 
-          # Existing repo database — repo-add updates it in place, keeping old entries
-          gh release download rolling \
-            --pattern 'blackarts.db.tar.gz' \
-            --pattern 'blackarts.files.tar.gz' \
-            --dir output \
-            --clobber 2>/dev/null || echo "No existing rolling release/database yet (first run)"
+          gh release download rolling -R "${GITHUB_REPOSITORY}" --pattern 'blackarts.db.tar.gz' --dir output --clobber 2>/dev/null || true
+          gh release download rolling -R "${GITHUB_REPOSITORY}" --pattern 'blackarts.files.tar.gz' --dir output --clobber 2>/dev/null || true
 
-          # Download ONLY new component packages (never re-download unchanged ones)
           while IFS=$'\t' read -r repo_path asset; do
             [ -n "$asset" ] || continue
             echo "[download] $asset from $repo_path"
-            gh release download "$repo_path" --pattern "$asset" --dir output --clobber
+            gh release download -R "$repo_path" --pattern "$asset" --dir output --clobber
           done < work/new-packages.txt
 
       - name: Import GPG signing key
@@ -94,9 +92,10 @@ jobs:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
+          set -euo pipefail
           mkdir -p /root/.gnupg && chmod 700 /root/.gnupg
-          echo "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
-          echo "${GPG_FINGERPRINT}:6:" | gpg --batch --import-ownertrust
+          printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          printf '%s:6:\n' "$GPG_FINGERPRINT" | gpg --batch --import-ownertrust
 
       - name: Sign new packages and update repository database
         if: steps.check.outputs.has_new == 'true'
@@ -106,24 +105,29 @@ jobs:
           set -euo pipefail
           cd output
 
-          # Layer 1: detached signature for each new package
-          for pkg in *.pkg.tar.zst; do
-            [ -f "$pkg" ] || continue
+          shopt -s nullglob
+          pkgs=(*.pkg.tar.zst)
+          if [ ${#pkgs[@]} -eq 0 ]; then
+            echo "::error::No .pkg.tar.zst files found in output/"
+            exit 1
+          fi
+
+          for pkg in "${pkgs[@]}"; do
             gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
           done
 
-          # Layer 2: signed repo database (repo-add preserves existing entries)
-          repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz ./*.pkg.tar.zst
+          repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
 
       - name: Create plain-file copies for GitHub Releases
         if: steps.check.outputs.has_new == 'true'
         run: |
+          set -euo pipefail
           cd output
           rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
           cp blackarts.db.tar.gz blackarts.db
-          cp blackarts.db.tar.gz.sig blackarts.db.sig
-          cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
-          cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
+          [ -f blackarts.db.tar.gz.sig ] && cp blackarts.db.tar.gz.sig blackarts.db.sig
+          [ -f blackarts.files.tar.gz ] && cp blackarts.files.tar.gz blackarts.files
+          [ -f blackarts.files.tar.gz.sig ] && cp blackarts.files.tar.gz.sig blackarts.files.sig
 
       - name: Publish to GitHub Release 'rolling'
         if: steps.check.outputs.has_new == 'true'
@@ -134,7 +138,8 @@ jobs:
           set -euo pipefail
           cd output
 
-          ASSETS=(
+          shopt -s nullglob
+          EXISTING=(
             *.pkg.tar.zst
             *.pkg.tar.zst.sig
             blackarts.db
@@ -146,11 +151,6 @@ jobs:
             blackarts.files.tar.gz
             blackarts.files.tar.gz.sig
           )
-
-          EXISTING=()
-          for f in "${ASSETS[@]}"; do
-            [ -f "$f" ] && EXISTING+=("$f")
-          done
 
           if [ ${#EXISTING[@]} -eq 0 ]; then
             echo "No files to upload."
@@ -164,7 +164,7 @@ jobs:
             echo "Creating new 'rolling' release..."
             gh release create rolling "${EXISTING[@]}" \
               -R "$REPO" \
-              --target main \
+              --target "${{ github.ref_name }}" \
               --title "Blackarts Rolling Repository" \
               --notes "Rolling package repository for Blackarts Linux. Synced automatically from component repos."
           fi

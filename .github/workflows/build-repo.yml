@@ -19,30 +19,32 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          # Enable community repo for github-cli
-          sed -i '/#\[community\]/,/Include/s/^#//' /etc/pacman.conf
-          pacman -Sy --noconfirm --needed base-devel git sudo gnupg tar zstd github-cli
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed base-devel git sudo gnupg tar zstd github-cli
 
       - name: Import GPG signing key
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
+          set -euo pipefail
           mkdir -p /root/.gnupg && chmod 700 /root/.gnupg
-          echo "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
-          echo "${GPG_FINGERPRINT}:6:" | gpg --batch --import-ownertrust
+          printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          printf '%s:6:\n' "$GPG_FINGERPRINT" | gpg --batch --import-ownertrust
 
       - name: Download Existing Release Packages (Preserve Unchanged Packages)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           mkdir -p output
-          gh release download rolling --dir output --pattern "*.pkg.tar.zst*" || echo "No existing release found, starting fresh."
+          gh release download rolling -R "${GITHUB_REPOSITORY}" --dir output --pattern "*.pkg.tar.zst*" || echo "No existing release found, starting fresh."
 
       - name: Compile Packages (with Upstream Git Fallback)
         env:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
+          set -euo pipefail
           chmod +x scripts/smart-build.sh
           ./scripts/smart-build.sh
 
@@ -50,32 +52,43 @@ jobs:
         env:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
+          set -euo pipefail
           cd output
-          ls -la *.pkg.tar.zst 2>/dev/null || echo "No packages found"
+          shopt -s nullglob
+          pkgs=(*.pkg.tar.zst)
+          if [ ${#pkgs[@]} -eq 0 ]; then
+            echo "::error::No .pkg.tar.zst packages found in output/"
+            exit 1
+          fi
 
           rm -f blackarts.db* blackarts.files* blackarts.gpg
-          repo-add --sign --key "${GPG_FINGERPRINT}" blackarts.db.tar.gz *.pkg.tar.zst
+          repo-add --sign --key "${GPG_FINGERPRINT}" blackarts.db.tar.gz "${pkgs[@]}"
 
           gpg --armor --export "${GPG_FINGERPRINT}" > blackarts.gpg
 
           rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
           cp blackarts.db.tar.gz blackarts.db
-          cp blackarts.db.tar.gz.sig blackarts.db.sig
-          cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
-          cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
+          [ -f blackarts.db.tar.gz.sig ] && cp blackarts.db.tar.gz.sig blackarts.db.sig
+          [ -f blackarts.files.tar.gz ] && cp blackarts.files.tar.gz blackarts.files
+          [ -f blackarts.files.tar.gz.sig ] && cp blackarts.files.tar.gz.sig blackarts.files.sig
 
           echo "Repository database created:"
-          ls -la blackarts.db* blackarts.files* 2>/dev/null
+          ls -la blackarts.db* blackarts.files* blackarts.gpg
 
       - name: Publish to GitHub Release 'rolling'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           git config --global --add safe.directory "$PWD" 2>/dev/null || true
+          cd output
 
-          ASSETS=(
+          shopt -s nullglob
+          EXISTING=(
             *.pkg.tar.zst
+            *.pkg.tar.zst.sig
+            blackarts.gpg
             blackarts.db
             blackarts.db.sig
             blackarts.db.tar.gz
@@ -85,12 +98,6 @@ jobs:
             blackarts.files.tar.gz
             blackarts.files.tar.gz.sig
           )
-
-          # Filter to only existing files
-          EXISTING=()
-          for f in "${ASSETS[@]}"; do
-            [ -f "$f" ] && EXISTING+=("$f")
-          done
 
           if [ ${#EXISTING[@]} -eq 0 ]; then
             echo "No files to upload, skipping release upload"
@@ -104,7 +111,7 @@ jobs:
             echo "Creating new 'rolling' release..."
             gh release create rolling "${EXISTING[@]}" \
               -R "$REPO" \
-              --target main \
+              --target "${{ github.ref_name }}" \
               --title "Blackarts Rolling Repository" \
               --notes "Rolling package repository for Blackarts Linux. Updated automatically via GitHub Actions."
           fi
