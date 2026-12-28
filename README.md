@@ -57,6 +57,13 @@ To add a new package:
 2. Commit and push
 3. GitHub Actions builds, signs, and publishes to the `rolling` release
 
+## Troubleshooting
+
+- **`curl: (35) Recv failure: Connection reset by peer` / `pacman` download resets:** This is a client-side network, ISP, proxy, or CDN redirect issue on `release-assets.githubusercontent.com`, not a broken repository. Retry `sudo pacman -Syy`, switch networks/VPN, or download release assets with `gh release download rolling -R gt-ayush/blackarts`.
+- **GPG trust / signature errors:** Run the keyring bootstrap commands above (`recv-keys` + `lsign-key` for `BA492ABDFDA5BC4E`), then `sudo pacman -Syy blackarts-keyring`.
+- **Duplicate `[blackarts]` entries:** Check `/etc/pacman.conf` and keep only one `[blackarts]` block with a trailing slash on `Server`.
+- **File conflicts:** Check package ownership with `pacman -Qo <path>` before forcing anything.
+
 ## License
 
 See `LICENSE` file.
