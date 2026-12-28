@@ -1,0 +1,20 @@
+pkgname=blackarts-keyring
+pkgver=20261229
+pkgrel=1
+pkgdesc="Blackarts rolling repository GPG keyring"
+arch=('any')
+url="https://github.com/gt-ayush/blackarts"
+license=('MIT')
+install=blackarts-keyring.install
+source=(
+  'blackarts.gpg'
+  'blackarts-trusted'
+  'blackarts-revoked'
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+package() {
+  install -Dm644 blackarts.gpg     "$pkgdir/usr/share/pacman/keyrings/blackarts.gpg"
+  install -Dm644 blackarts-trusted "$pkgdir/usr/share/pacman/keyrings/blackarts-trusted"
+  install -Dm644 blackarts-revoked "$pkgdir/usr/share/pacman/keyrings/blackarts-revoked"
+}

@@ -37,6 +37,9 @@ jobs:
           printf '%s:6:\n' "$GPG_FINGERPRINT" | gpg --batch --import-ownertrust
 
       - name: Prepare builder user and keyring
+        env:
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+          GNUPGHOME: /root/.gnupg
         run: |
           set -euo pipefail
           useradd -m -G wheel builder 2>/dev/null || true
@@ -44,7 +47,19 @@ jobs:
           chmod 0440 /etc/sudoers.d/builder
 
           mkdir -p /home/builder /tmp/pkgout
-          cp -a /root/.gnupg /home/builder/.gnupg 2>/dev/null || true
+          cp -a "$GNUPGHOME" /home/builder/.gnupg 2>/dev/null || true
+
+          keyring_dir="$GITHUB_WORKSPACE/packages/blackarts-keyring"
+          if [ -d "$keyring_dir" ] && [ -n "${GPG_FINGERPRINT:-}" ]; then
+            gpg --batch --yes --export "$GPG_FINGERPRINT" > "$keyring_dir/blackarts.gpg"
+            [ -f "$keyring_dir/blackarts-trusted" ] || : > "$keyring_dir/blackarts-trusted"
+            [ -f "$keyring_dir/blackarts-revoked" ] || : > "$keyring_dir/blackarts-revoked"
+            if [ -f "$keyring_dir/blackarts-keyring.install.in" ]; then
+              sed "s/__GPG_FINGERPRINT__/${GPG_FINGERPRINT}/g" \
+                "$keyring_dir/blackarts-keyring.install.in" > "$keyring_dir/blackarts-keyring.install"
+            fi
+          fi
+
           chown -R builder:builder /home/builder /tmp/pkgout
           if [ -d "$GITHUB_WORKSPACE/packages" ]; then
             chown -R builder:builder "$GITHUB_WORKSPACE/packages"

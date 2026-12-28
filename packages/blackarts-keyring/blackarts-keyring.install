@@ -1,0 +1,13 @@
+post_install() {
+  local fpr="__GPG_FINGERPRINT__"
+  if [ -x /usr/bin/pacman-key ]; then
+    pacman-key --populate blackarts 2>/dev/null || true
+    if [ -n "$fpr" ]; then
+      pacman-key --lsign-key "$fpr" 2>/dev/null || true
+    fi
+  fi
+}
+
+post_upgrade() {
+  post_install
+}
