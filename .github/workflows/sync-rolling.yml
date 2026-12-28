@@ -70,7 +70,7 @@ jobs:
             --jq '.artifacts[0].id // empty' 2>/dev/null || true)"
           echo "artifact_id=${artifact_id}" >> "$GITHUB_OUTPUT"
 
-      - name: Stage candidates, prune older versions, and detect changes
+      - name: Stage candidates, prune older and removed packages, and detect changes
         id: plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -87,14 +87,16 @@ jobs:
           fi
 
           # Download external packages (and their .sig if present)
-          while IFS=$'\t' read -r repo_path tag asset; do
-            [ -n "$asset" ] || continue
-            if gh release download "$tag" -R "$repo_path" --pattern "$asset" --dir output --clobber; then
-              gh release download "$tag" -R "$repo_path" --pattern "${asset}.sig" --dir output --clobber 2>/dev/null || true
-            else
-              echo "::warning::Failed to download $asset from $repo_path ($tag)"
-            fi
-          done < work/external-packages.txt
+          if [ -s work/external-packages.txt ]; then
+            while IFS=$'\t' read -r repo_path tag asset _rest; do
+              [ -n "${asset:-}" ] || continue
+              if gh release download "$tag" -R "$repo_path" --pattern "$asset" --dir output --clobber; then
+                gh release download "$tag" -R "$repo_path" --pattern "${asset}.sig" --dir output --clobber 2>/dev/null || true
+              else
+                echo "::warning::Failed to download $asset from $repo_path ($tag)"
+              fi
+            done < work/external-packages.txt
+          fi
 
           # Download latest local-packages artifact if present
           if [ -n "${ARTIFACT_ID:-}" ]; then
@@ -102,31 +104,78 @@ jobs:
             unzip -qo work/local-packages.zip -d output/
           fi
 
+          # Build allowed pkgname set from local PKGBUILDs + external-packages.txt
+          declare -A allowed_pkgs=()
+          local_count=0
+          for pkgbuild in "$GITHUB_WORKSPACE"/packages/*/PKGBUILD; do
+            [ -f "$pkgbuild" ] || continue
+            while IFS= read -r n; do
+              [ -n "$n" ] || continue
+              allowed_pkgs["$n"]=1
+              local_count=$((local_count + 1))
+            done < <(bash -c 'source "$1"; printf "%s\n" "${pkgname[@]}"' _ "$pkgbuild")
+          done
+
+          if [ -s work/external-packages.txt ]; then
+            while IFS=$'\t' read -r _repo _tag asset ext_pkg; do
+              if [ -n "${ext_pkg:-}" ]; then
+                allowed_pkgs["$ext_pkg"]=1
+              elif [ -n "${asset:-}" ]; then
+                ext_base="${asset%.pkg.tar.zst}"
+                ext_rest="${ext_base%-*}" # arch
+                ext_rest="${ext_rest%-*}" # pkgrel
+                ext_rest="${ext_rest%-*}" # pkgver
+                [ -n "$ext_rest" ] && allowed_pkgs["$ext_rest"]=1
+              fi
+            done < work/external-packages.txt
+          fi
+
           cd output
           shopt -s nullglob
 
-          # Keep only the newest version per pkgname using vercmp
-          declare -A latest_pkg
+          parse_pkgname() {
+            local fname="$1"
+            local base="${fname%.pkg.tar.zst}"
+            local rest="${base%-*}" # arch
+            rest="${rest%-*}"        # pkgrel
+            rest="${rest%-*}"        # pkgver
+            printf '%s\n' "$rest"
+          }
+
+          parse_ver() {
+            local fname="$1"
+            local base="${fname%.pkg.tar.zst}"
+            local rest="${base%-*}" # arch
+            local pkgrel="${rest##*-}"
+            rest="${rest%-*}"        # pkgrel
+            local pkgver="${rest##*-}"
+            printf '%s-%s\n' "$pkgver" "$pkgrel"
+          }
+
+          # 1. Drop orphaned packages no longer in packages/*/PKGBUILD or external-packages.txt
+          if [ "$local_count" -gt 0 ]; then
+            for pkg in *.pkg.tar.zst; do
+              pkgname="$(parse_pkgname "$pkg")"
+              if [ -z "${allowed_pkgs[$pkgname]:-}" ]; then
+                echo "[prune] Removing orphaned package: $pkg"
+                rm -f "$pkg" "${pkg}.sig"
+              fi
+            done
+          else
+            echo "::warning::No local PKGBUILDs found; skipping orphan package prune for safety."
+          fi
+
+          # 2. Keep only the newest version per pkgname using vercmp
+          declare -A latest_pkg=()
           for pkg in *.pkg.tar.zst; do
-            base="${pkg%.pkg.tar.zst}"
-            rest="${base%-*}"
-            pkgrel="${rest##*-}"
-            rest="${rest%-*}"
-            pkgver="${rest##*-}"
-            pkgname="${rest%-*}"
-            ver="${pkgver}-${pkgrel}"
+            pkgname="$(parse_pkgname "$pkg")"
+            ver="$(parse_ver "$pkg")"
 
             prev="${latest_pkg[$pkgname]:-}"
             if [ -z "$prev" ]; then
               latest_pkg[$pkgname]="$pkg"
             else
-              prev_base="${prev%.pkg.tar.zst}"
-              prev_rest="${prev_base%-*}"
-              prev_pkgrel="${prev_rest##*-}"
-              prev_rest="${prev_rest%-*}"
-              prev_pkgver="${prev_rest%-*}"
-              prev_ver="${prev_pkgver}-${prev_pkgrel}"
-
+              prev_ver="$(parse_ver "$prev")"
               if [ "$(vercmp "$ver" "$prev_ver")" -gt 0 ]; then
                 latest_pkg[$pkgname]="$pkg"
               fi
@@ -134,14 +183,14 @@ jobs:
           done
 
           for pkg in *.pkg.tar.zst; do
-            pkgname="$(echo "$pkg" | sed -E 's/-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$//')"
+            pkgname="$(parse_pkgname "$pkg")"
             if [ "${latest_pkg[$pkgname]:-}" != "$pkg" ]; then
-              echo "[prune] Dropping older local candidate: $pkg"
+              echo "[prune] Dropping older candidate: $pkg"
               rm -f "$pkg" "${pkg}.sig"
             fi
           done
 
-          # Compute desired package/sig names vs current rolling release assets
+          # 3. Compute desired package/sig names vs current rolling release assets
           : > ../work/desired-pkgs.txt
           for pkg in *.pkg.tar.zst; do
             printf '%s\n' "$pkg" >> ../work/desired-pkgs.txt
@@ -175,7 +224,7 @@ jobs:
           echo "Packages to delete:"
           cat ../work/to-delete.txt || true
           echo "changed=${changed}" >> "$GITHUB_OUTPUT"
-
+          
       - name: Sign new packages and rebuild DB only when changed
         if: steps.plan.outputs.changed == 'true'
         env:
