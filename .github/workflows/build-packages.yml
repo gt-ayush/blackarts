@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-packages:
@@ -36,7 +37,7 @@ jobs:
           printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
           printf '%s:6:\n' "$GPG_FINGERPRINT" | gpg --batch --import-ownertrust
 
-      - name: Prepare builder user and keyring
+      - name: Prepare builder user and keyring files
         env:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
           GNUPGHOME: /root/.gnupg
@@ -46,7 +47,7 @@ jobs:
           printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
           chmod 0440 /etc/sudoers.d/builder
 
-          mkdir -p /home/builder /tmp/pkgout
+          mkdir -p /home/builder /tmp/pkgout "$GITHUB_WORKSPACE/work/pkgout"
           cp -a "$GNUPGHOME" /home/builder/.gnupg 2>/dev/null || true
 
           keyring_dir="$GITHUB_WORKSPACE/packages/blackarts-keyring"
@@ -60,12 +61,12 @@ jobs:
             fi
           fi
 
-          chown -R builder:builder /home/builder /tmp/pkgout
+          chown -R builder:builder /home/builder /tmp/pkgout "$GITHUB_WORKSPACE/work"
           if [ -d "$GITHUB_WORKSPACE/packages" ]; then
             chown -R builder:builder "$GITHUB_WORKSPACE/packages"
           fi
 
-      - name: Build only packages/ directories
+      - name: Build and sign packages/ directories
         id: build
         env:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
@@ -84,61 +85,23 @@ jobs:
           fi
 
           if [ "$built" -eq 0 ]; then
-            echo "No PKGBUILD directories found under packages/; nothing to publish."
+            echo "No PKGBUILD directories found under packages/; nothing to stage."
             echo "has_built=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "has_built=true" >> "$GITHUB_OUTPUT"
-
-      - name: Sign, build DB, and upload to packages release
-        if: steps.build.outputs.has_built == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
-          GNUPGHOME: /root/.gnupg
-          REPO: ${{ github.repository }}
-          RELEASE_TAG: packages-rolling
-        run: |
-          set -euo pipefail
-          mkdir -p work/out
-          mv /tmp/pkgout/*.pkg.tar.zst work/out/
-          cd work/out
 
           shopt -s nullglob
-          pkgs=(*.pkg.tar.zst)
-          [ ${#pkgs[@]} -gt 0 ] || { echo "::error::No built packages in work/out"; exit 1; }
-
-          for pkg in "${pkgs[@]}"; do
+          for pkg in /tmp/pkgout/*.pkg.tar.zst; do
             gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
+            mv "$pkg" "${pkg}.sig" "$GITHUB_WORKSPACE/work/pkgout/"
           done
 
-          repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
+          echo "has_built=true" >> "$GITHUB_OUTPUT"
 
-          rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
-          cp blackarts.db.tar.gz blackarts.db
-          [ -f blackarts.db.tar.gz.sig ] && cp blackarts.db.tar.gz.sig blackarts.db.sig
-          [ -f blackarts.files.tar.gz ] && cp blackarts.files.tar.gz blackarts.files
-          [ -f blackarts.files.tar.gz.sig ] && cp blackarts.files.tar.gz.sig blackarts.files.sig
-
-          assets=(
-            *.pkg.tar.zst
-            *.pkg.tar.zst.sig
-            blackarts.db
-            blackarts.db.sig
-            blackarts.db.tar.gz
-            blackarts.db.tar.gz.sig
-            blackarts.files
-            blackarts.files.sig
-            blackarts.files.tar.gz
-            blackarts.files.tar.gz.sig
-          )
-
-          if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${assets[@]}" -R "$REPO" --clobber
-          else
-            gh release create "$RELEASE_TAG" "${assets[@]}" \
-              -R "$REPO" \
-              --target "${{ github.ref_name }}" \
-              --title "Blackarts Packages (packages/)" \
-              --notes "Packages built directly from packages/ in gt-ayush/blackarts."
-          fi
+      - name: Upload built packages + signatures as artifact
+        if: steps.build.outputs.has_built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-packages
+          path: work/pkgout/*.pkg.tar.zst*
+          if-no-files-found: error

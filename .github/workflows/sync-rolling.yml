@@ -4,9 +4,13 @@ on:
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
+  workflow_run:
+    workflows: ["Build Packages (packages/ only)"]
+    types: [completed]
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   sync:
@@ -20,65 +24,82 @@ jobs:
       - name: Install tools
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed gnupg tar zstd github-cli
+          pacman -Syu --noconfirm --needed gnupg tar zstd unzip curl jq github-cli
 
-      - name: Find new prebuilt packages
+      - name: Find new prebuilt packages and check local artifact
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           mkdir -p work
           : > work/new-packages.txt
 
-          rolling_assets="$(gh release view rolling -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          rolling_assets="$(gh release view rolling -R "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)"
           echo "Existing rolling assets:"
           printf '  %s\n' ${rolling_assets:-<none>}
 
-          while IFS= read -r repo_url || [ -n "$repo_url" ]; do
-            repo_url="${repo_url%$'\r'}"
-            repo_url="${repo_url#"${repo_url%%[![:space:]]*}"}"
-            repo_url="${repo_url%"${repo_url##*[![:space:]]}"}"
-            [ -n "$repo_url" ] || continue
-            case "$repo_url" in '#'*) continue ;; esac
+          if [ -f external.repos ]; then
+            while IFS= read -r repo_url || [ -n "$repo_url" ]; do
+              repo_url="${repo_url%$'\r'}"
+              repo_url="${repo_url#"${repo_url%%[![:space:]]*}"}"
+              repo_url="${repo_url%"${repo_url##*[![:space:]]}"}"
+              [ -n "$repo_url" ] || continue
+              case "$repo_url" in '#'*) continue ;; esac
 
-            repo_path="${repo_url#https://github.com/}"
-            repo_path="${repo_path%.git}"
+              repo_path="${repo_url#https://github.com/}"
+              repo_path="${repo_path%.git}"
 
-            pairs="$(gh api "repos/${repo_path}/releases" --paginate --jq '.[] | select(.draft == false) | .tag_name as $t | .assets[]? | "\($t)\t\(.name)"' 2>/dev/null || true)"
-            echo "Release assets in ${repo_path}:"
-            printf '  %s\n' ${pairs:-<none>}
+              pairs="$(gh api "repos/${repo_path}/releases" --paginate --jq '.[] | select(.draft == false) | .tag_name as $t | .assets[]? | "\($t)\t\(.name)"' 2>/dev/null || true)"
+              echo "Release assets in ${repo_path}:"
+              printf '  %s\n' ${pairs:-<none>}
 
-            while IFS=$'\t' read -r tag asset; do
-              [ -n "$asset" ] || continue
-              case "$asset" in
-                *.pkg.tar.zst)
-                  case "$asset" in *-debug-*.pkg.tar.zst) continue ;; esac
-                  if ! grep -qxF -- "$asset" <<< "$rolling_assets"; then
-                    printf '%s\t%s\t%s\n' "$repo_path" "$tag" "$asset" >> work/new-packages.txt
-                    echo "::notice::New package: $asset ($repo_path @ $tag)"
-                  fi
-                  ;;
-              esac
-            done <<< "$pairs"
-          done < external.repos
-
-          if [ ! -s work/new-packages.txt ]; then
-            echo "has_new=false" >> "$GITHUB_OUTPUT"
-            exit 0
+              while IFS=$'\t' read -r tag asset; do
+                [ -n "$asset" ] || continue
+                case "$asset" in
+                  *.pkg.tar.zst)
+                    case "$asset" in *-debug-*.pkg.tar.zst) continue ;; esac
+                    if ! grep -qxF -- "$asset" <<< "$rolling_assets"; then
+                      printf '%s\t%s\t%s\n' "$repo_path" "$tag" "$asset" >> work/new-packages.txt
+                      echo "::notice::New package: $asset ($repo_path @ $tag)"
+                    fi
+                    ;;
+                esac
+              done <<< "$pairs"
+            done < external.repos
           fi
-          echo "has_new=true" >> "$GITHUB_OUTPUT"
 
-      - name: Download existing DB and new packages
+          # Check if a local-packages artifact exists on the latest successful build-packages run
+          artifact_id="$(gh api "repos/${REPO}/actions/artifacts?name=local-packages&per_page=1" \
+            --jq '.artifacts[0].id // empty' 2>/dev/null || true)"
+
+          has_artifact=false
+          if [ -n "$artifact_id" ]; then
+            echo "Found local-packages artifact id=${artifact_id}"
+            echo "artifact_id=${artifact_id}" >> "$GITHUB_OUTPUT"
+            has_artifact=true
+          fi
+
+          has_new=false
+          if [ -s work/new-packages.txt ] || [ "$has_artifact" = "true" ]; then
+            has_new=true
+          fi
+
+          echo "has_new=${has_new}" >> "$GITHUB_OUTPUT"
+
+      - name: Download existing DB, external packages, and local artifact packages
         if: steps.check.outputs.has_new == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ARTIFACT_ID: ${{ steps.check.outputs.artifact_id }}
         run: |
           set -euo pipefail
           mkdir -p output
 
-          gh release download rolling -R "${GITHUB_REPOSITORY}" --pattern 'blackarts.db.tar.gz' --dir output --clobber 2>/dev/null || true
-          gh release download rolling -R "${GITHUB_REPOSITORY}" --pattern 'blackarts.files.tar.gz' --dir output --clobber 2>/dev/null || true
+          gh release download rolling -R "$REPO" --pattern 'blackarts.db.tar.gz' --dir output --clobber 2>/dev/null || true
+          gh release download rolling -R "$REPO" --pattern 'blackarts.files.tar.gz' --dir output --clobber 2>/dev/null || true
 
           downloaded=0
           while IFS=$'\t' read -r repo_path tag asset; do
@@ -91,8 +112,15 @@ jobs:
             fi
           done < work/new-packages.txt
 
+          if [ -n "${ARTIFACT_ID:-}" ]; then
+            echo "[artifact] Downloading local-packages id=${ARTIFACT_ID}"
+            gh api "repos/${REPO}/actions/artifacts/${ARTIFACT_ID}/zip" > work/local-packages.zip
+            unzip -qo work/local-packages.zip -d output/
+            downloaded=$((downloaded + 1))
+          fi
+
           if [ "$downloaded" -eq 0 ]; then
-            echo "::error::No new packages could be downloaded."
+            echo "::error::No packages could be downloaded."
             exit 1
           fi
 
@@ -111,10 +139,10 @@ jobs:
           cd output
           shopt -s nullglob
           pkgs=(*.pkg.tar.zst)
-          [ ${#pkgs[@]} -gt 0 ] || { echo "::error::No .pkg.tar.zst files downloaded"; exit 1; }
+          [ ${#pkgs[@]} -gt 0 ] || { echo "::error::No .pkg.tar.zst files in output/"; exit 1; }
 
           for pkg in "${pkgs[@]}"; do
-            gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
+            [ -f "${pkg}.sig" ] || gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
           done
 
           repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
@@ -125,7 +153,7 @@ jobs:
           [ -f blackarts.files.tar.gz ] && cp blackarts.files.tar.gz blackarts.files
           [ -f blackarts.files.tar.gz.sig ] && cp blackarts.files.tar.gz.sig blackarts.files.sig
 
-      - name: Upload to rolling release
+      - name: Upload to single rolling release
         if: steps.check.outputs.has_new == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -155,5 +183,5 @@ jobs:
               -R "$REPO" \
               --target "${{ github.ref_name }}" \
               --title "Blackarts Rolling Repository" \
-              --notes "Prebuilt packages synced and signed from component repos."
+              --notes "Prebuilt and supporting packages synced and signed into rolling."
           fi
