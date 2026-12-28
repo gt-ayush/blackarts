@@ -117,7 +117,7 @@ jobs:
             gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
           done
 
-          repo-add --sign --files --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
+          repo-add --sign -f --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
 
           rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
           cp blackarts.db.tar.gz blackarts.db
