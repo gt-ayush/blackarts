@@ -98,7 +98,6 @@ jobs:
           set -euo pipefail
           mkdir -p output
 
-          # Pull existing packages & signatures from rolling so vercmp can keep the newest across all versions
           gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst' --dir output --clobber 2>/dev/null || true
           gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst.sig' --dir output --clobber 2>/dev/null || true
 
@@ -190,10 +189,21 @@ jobs:
 
           repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
 
-          cp blackarts.db.tar.gz blackarts.db
-          [ -f blackarts.db.tar.gz.sig ] && cp blackarts.db.tar.gz.sig blackarts.db.sig
-          [ -f blackarts.files.tar.gz ] && cp blackarts.files.tar.gz blackarts.files
-          [ -f blackarts.files.tar.gz.sig ] && cp blackarts.files.tar.gz.sig blackarts.files.sig
+          for base in blackarts.db blackarts.files; do
+            src="${base}.tar.gz"
+            [ -f "$src" ] || continue
+            tmp_copy="$(mktemp)"
+            cp -L "$src" "$tmp_copy"
+            rm -f "$base"
+            mv "$tmp_copy" "$base"
+
+            if [ -f "${src}.sig" ]; then
+              tmp_sig="$(mktemp)"
+              cp -L "${src}.sig" "$tmp_sig"
+              rm -f "${base}.sig"
+              mv "$tmp_sig" "${base}.sig"
+            fi
+          done
 
       - name: Prune stale release assets and upload to rolling
         if: steps.check.outputs.has_new == 'true'
