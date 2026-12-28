@@ -71,7 +71,6 @@ jobs:
             done < external.repos
           fi
 
-          # Check if a local-packages artifact exists on the latest build-packages run
           artifact_id="$(gh api "repos/${REPO}/actions/artifacts?name=local-packages&per_page=1" \
             --jq '.artifacts[0].id // empty' 2>/dev/null || true)"
 
@@ -89,7 +88,7 @@ jobs:
 
           echo "has_new=${has_new}" >> "$GITHUB_OUTPUT"
 
-      - name: Download existing DB, external packages, and local artifact packages
+      - name: Download existing release packages, new external packages, and local artifact
         if: steps.check.outputs.has_new == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -99,14 +98,16 @@ jobs:
           set -euo pipefail
           mkdir -p output
 
-          gh release download rolling -R "$REPO" --pattern 'blackarts.db.tar.gz' --dir output --clobber 2>/dev/null || true
-          gh release download rolling -R "$REPO" --pattern 'blackarts.files.tar.gz' --dir output --clobber 2>/dev/null || true
+          # Pull existing packages & signatures from rolling so vercmp can keep the newest across all versions
+          gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst' --dir output --clobber 2>/dev/null || true
+          gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst.sig' --dir output --clobber 2>/dev/null || true
 
           downloaded=0
           while IFS=$'\t' read -r repo_path tag asset; do
             [ -n "$asset" ] || continue
             echo "[download] ${repo_path} tag=${tag} asset=${asset}"
             if gh release download "$tag" -R "$repo_path" --pattern "$asset" --dir output --clobber; then
+              gh release download "$tag" -R "$repo_path" --pattern "${asset}.sig" --dir output --clobber 2>/dev/null || true
               downloaded=$((downloaded + 1))
             else
               echo "::warning::Failed to download $asset from $repo_path ($tag)"
@@ -120,12 +121,14 @@ jobs:
             downloaded=$((downloaded + 1))
           fi
 
-          if [ "$downloaded" -eq 0 ]; then
-            echo "::error::No packages could be downloaded."
+          shopt -s nullglob
+          pkgs=(output/*.pkg.tar.zst)
+          if [ "$downloaded" -eq 0 ] && [ ${#pkgs[@]} -eq 0 ]; then
+            echo "::error::No packages available in output/."
             exit 1
           fi
 
-      - name: Import GPG key, sign packages, and update DB
+      - name: Prune older versions, sign packages, and rebuild DB
         if: steps.check.outputs.has_new == 'true'
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
@@ -139,8 +142,47 @@ jobs:
 
           cd output
           shopt -s nullglob
+
+          declare -A latest_pkg
+          for pkg in *.pkg.tar.zst; do
+            base="${pkg%.pkg.tar.zst}"
+            rest="${base%-*}"
+            pkgrel="${rest##*-}"
+            rest="${rest%-*}"
+            pkgver="${rest##*-}"
+            pkgname="${rest%-*}"
+            ver="${pkgver}-${pkgrel}"
+
+            prev="${latest_pkg[$pkgname]:-}"
+            if [ -z "$prev" ]; then
+              latest_pkg[$pkgname]="$pkg"
+            else
+              prev_base="${prev%.pkg.tar.zst}"
+              prev_rest="${prev_base%-*}"
+              prev_pkgrel="${prev_rest##*-}"
+              prev_rest="${prev_rest%-*}"
+              prev_pkgver="${prev_rest%-*}"
+              prev_ver="${prev_pkgver}-${prev_pkgrel}"
+
+              if [ "$(vercmp "$ver" "$prev_ver")" -gt 0 ]; then
+                latest_pkg[$pkgname]="$pkg"
+              fi
+            fi
+          done
+
+          for pkg in *.pkg.tar.zst; do
+            pkgname="$(echo "$pkg" | sed -E 's/-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$//')"
+            if [ "${latest_pkg[$pkgname]:-}" != "$pkg" ]; then
+              echo "[prune] Removing older package: $pkg"
+              rm -f "$pkg" "${pkg}.sig"
+            fi
+          done
+
+          rm -f blackarts.db blackarts.db.sig blackarts.db.tar.gz blackarts.db.tar.gz.sig \
+                blackarts.files blackarts.files.sig blackarts.files.tar.gz blackarts.files.tar.gz.sig
+
           pkgs=(*.pkg.tar.zst)
-          [ ${#pkgs[@]} -gt 0 ] || { echo "::error::No .pkg.tar.zst files in output/"; exit 1; }
+          [ ${#pkgs[@]} -gt 0 ] || { echo "::error::No .pkg.tar.zst files left in output/"; exit 1; }
 
           for pkg in "${pkgs[@]}"; do
             [ -f "${pkg}.sig" ] || gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
@@ -148,13 +190,12 @@ jobs:
 
           repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
 
-          rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
           cp blackarts.db.tar.gz blackarts.db
           [ -f blackarts.db.tar.gz.sig ] && cp blackarts.db.tar.gz.sig blackarts.db.sig
           [ -f blackarts.files.tar.gz ] && cp blackarts.files.tar.gz blackarts.files
           [ -f blackarts.files.tar.gz.sig ] && cp blackarts.files.tar.gz.sig blackarts.files.sig
 
-      - name: Upload to single rolling release
+      - name: Prune stale release assets and upload to rolling
         if: steps.check.outputs.has_new == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -163,6 +204,19 @@ jobs:
           set -euo pipefail
           cd output
           shopt -s nullglob
+
+          if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
+            existing_pkgs="$(gh release view rolling -R "$REPO" --json assets \
+              --jq '.assets[].name | select(endswith(".pkg.tar.zst") or endswith(".pkg.tar.zst.sig"))')"
+
+            while IFS= read -r old_asset; do
+              [ -n "$old_asset" ] || continue
+              if [ ! -e "$old_asset" ]; then
+                echo "[release-prune] Deleting stale asset: $old_asset"
+                gh release delete-asset rolling "$old_asset" -R "$REPO" --yes
+              fi
+            done <<< "$existing_pkgs"
+          fi
 
           assets=(
             *.pkg.tar.zst
