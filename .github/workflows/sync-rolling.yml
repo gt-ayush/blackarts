@@ -45,7 +45,6 @@ jobs:
             repo_path="${repo_url#https://github.com/}"
             repo_path="${repo_path%.git}"
 
-            # Skip drafts; pull tag + asset pairs so downloads are deterministic
             pairs="$(gh api "repos/${repo_path}/releases" --paginate --jq '.[] | select(.draft == false) | .tag_name as $t | .assets[]? | "\($t)\t\(.name)"' 2>/dev/null || true)"
             echo "Release assets in ${repo_path}:"
             printf '  %s\n' ${pairs:-<none>}
@@ -102,9 +101,10 @@ jobs:
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+          GNUPGHOME: /root/.gnupg
         run: |
           set -euo pipefail
-          mkdir -p /root/.gnupg && chmod 700 /root/.gnupg
+          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
           printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
           printf '%s:6:\n' "$GPG_FINGERPRINT" | gpg --batch --import-ownertrust
 
@@ -118,7 +118,6 @@ jobs:
           done
 
           repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
-          repo-add --sign --key "$GPG_FINGERPRINT" blackarts.files.tar.gz "${pkgs[@]}"
 
           rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
           cp blackarts.db.tar.gz blackarts.db
