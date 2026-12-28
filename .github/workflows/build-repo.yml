@@ -19,6 +19,8 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          # Enable community repo for github-cli
+          sed -i '/#\[community\]/,/Include/s/^#//' /etc/pacman.conf
           pacman -Sy --noconfirm --needed base-devel git sudo gnupg tar zstd github-cli
 
       - name: Import GPG signing key
@@ -42,39 +44,28 @@ jobs:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
           chmod +x scripts/smart-build.sh
-          ./scripts/smart-build.sh || true
+          ./scripts/smart-build.sh
 
       - name: Generate Signed Pacman Repository Database
         env:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
           cd output
+          ls -la *.pkg.tar.zst 2>/dev/null || echo "No packages found"
 
-          # Check if any packages exist
-          if ls *.pkg.tar.zst 1>/dev/null 2>&1; then
-            echo "Packages found, creating repository database..."
-            repo-add --sign --key "${GPG_FINGERPRINT}" blackarts.db.tar.gz *.pkg.tar.zst
+          rm -f blackarts.db* blackarts.files* blackarts.gpg
+          repo-add --sign --key "${GPG_FINGERPRINT}" blackarts.db.tar.gz *.pkg.tar.zst
 
-            cp blackarts.db.tar.gz blackarts.db
-            cp blackarts.db.tar.gz.sig blackarts.db.sig
-            cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
-            cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
-          else
-            echo "No packages found, creating empty database placeholder..."
-            touch blackarts.db.tar.gz
-            cp blackarts.db.tar.gz blackarts.db
-            touch blackarts.db.sig
-            cp blackarts.db.tar.gz.sig blackarts.db.sig 2>/dev/null || true
-            touch blackarts.files.tar.gz
-            cp blackarts.files.tar.gz blackarts.files
-            cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
-          fi
+          gpg --armor --export "${GPG_FINGERPRINT}" > blackarts.gpg
 
-          echo "Repository files:"
-          ls -la blackarts.db* blackarts.files* blackarts.gpg 2>/dev/null || echo "No database files created"
+          rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
+          cp blackarts.db.tar.gz blackarts.db
+          cp blackarts.db.tar.gz.sig blackarts.db.sig
+          cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
+          cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
 
-          # Export public key
-          gpg --armor --export "${GPG_FINGERPRINT}" > blackarts.gpg 2>/dev/null || true
+          echo "Repository database created:"
+          ls -la blackarts.db* blackarts.files* 2>/dev/null
 
       - name: Publish to GitHub Release 'rolling'
         env:
