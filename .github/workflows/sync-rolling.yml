@@ -32,6 +32,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
           mkdir -p work
@@ -66,8 +68,15 @@ jobs:
             done < external.repos
           fi
 
-          artifact_id="$(gh api "repos/${REPO}/actions/artifacts?name=local-packages&per_page=1" \
-            --jq '.artifacts[0].id // empty' 2>/dev/null || true)"
+          artifact_id=""
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ -n "${RUN_ID:-}" ]; then
+            artifact_id="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" \
+              --jq '.artifacts[] | select(.name == "local-packages" and .expired == false) | .id' \
+              | head -n 1 || true)"
+          else
+            artifact_id="$(gh api "repos/${REPO}/actions/artifacts?name=local-packages&per_page=1" \
+              --jq '.artifacts[0].id // empty' 2>/dev/null || true)"
+          fi
           echo "artifact_id=${artifact_id}" >> "$GITHUB_OUTPUT"
 
       - name: Stage candidates, prune older and removed packages, and detect changes
@@ -80,13 +89,11 @@ jobs:
           set -euo pipefail
           mkdir -p output work
 
-          # Pull existing packages/sigs from rolling so vercmp sees current versions
           if [ -s work/rolling-assets.txt ]; then
             gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst' --dir output --clobber 2>/dev/null || true
             gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst.sig' --dir output --clobber 2>/dev/null || true
           fi
 
-          # Download external packages (and their .sig if present)
           if [ -s work/external-packages.txt ]; then
             while IFS=$'\t' read -r repo_path tag asset _rest; do
               [ -n "${asset:-}" ] || continue
@@ -98,13 +105,11 @@ jobs:
             done < work/external-packages.txt
           fi
 
-          # Download latest local-packages artifact if present
           if [ -n "${ARTIFACT_ID:-}" ]; then
             gh api "repos/${REPO}/actions/artifacts/${ARTIFACT_ID}/zip" > work/local-packages.zip
             unzip -qo work/local-packages.zip -d output/
           fi
 
-          # Build allowed pkgname set from local PKGBUILDs + external-packages.txt
           declare -A allowed_pkgs=()
           local_count=0
           for pkgbuild in "$GITHUB_WORKSPACE"/packages/*/PKGBUILD; do
@@ -122,9 +127,9 @@ jobs:
                 allowed_pkgs["$ext_pkg"]=1
               elif [ -n "${asset:-}" ]; then
                 ext_base="${asset%.pkg.tar.zst}"
-                ext_rest="${ext_base%-*}" # arch
-                ext_rest="${ext_rest%-*}" # pkgrel
-                ext_rest="${ext_rest%-*}" # pkgver
+                ext_rest="${ext_base%-*}"
+                ext_rest="${ext_rest%-*}"
+                ext_rest="${ext_rest%-*}"
                 [ -n "$ext_rest" ] && allowed_pkgs["$ext_rest"]=1
               fi
             done < work/external-packages.txt
@@ -136,23 +141,22 @@ jobs:
           parse_pkgname() {
             local fname="$1"
             local base="${fname%.pkg.tar.zst}"
-            local rest="${base%-*}" # arch
-            rest="${rest%-*}"        # pkgrel
-            rest="${rest%-*}"        # pkgver
+            local rest="${base%-*}"
+            rest="${rest%-*}"
+            rest="${rest%-*}"
             printf '%s\n' "$rest"
           }
 
           parse_ver() {
             local fname="$1"
             local base="${fname%.pkg.tar.zst}"
-            local rest="${base%-*}" # arch
+            local rest="${base%-*}"
             local pkgrel="${rest##*-}"
-            rest="${rest%-*}"        # pkgrel
+            rest="${rest%-*}"
             local pkgver="${rest##*-}"
             printf '%s-%s\n' "$pkgver" "$pkgrel"
           }
 
-          # 1. Drop orphaned packages no longer in packages/*/PKGBUILD or external-packages.txt
           if [ "$local_count" -gt 0 ]; then
             for pkg in *.pkg.tar.zst; do
               pkgname="$(parse_pkgname "$pkg")"
@@ -165,7 +169,6 @@ jobs:
             echo "::warning::No local PKGBUILDs found; skipping orphan package prune for safety."
           fi
 
-          # 2. Keep only the newest version per pkgname using vercmp
           declare -A latest_pkg=()
           for pkg in *.pkg.tar.zst; do
             pkgname="$(parse_pkgname "$pkg")"
@@ -190,7 +193,6 @@ jobs:
             fi
           done
 
-          # 3. Compute desired package/sig names vs current rolling release assets
           : > ../work/desired-pkgs.txt
           for pkg in *.pkg.tar.zst; do
             printf '%s\n' "$pkg" >> ../work/desired-pkgs.txt
@@ -224,7 +226,7 @@ jobs:
           echo "Packages to delete:"
           cat ../work/to-delete.txt || true
           echo "changed=${changed}" >> "$GITHUB_OUTPUT"
-          
+
       - name: Sign new packages and rebuild DB only when changed
         if: steps.plan.outputs.changed == 'true'
         env:
@@ -277,10 +279,15 @@ jobs:
           cd output
 
           if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
+            current_assets="$(gh release view rolling -R "$REPO" --json assets --jq '.assets[].name')"
             while IFS= read -r old_asset; do
               [ -n "$old_asset" ] || continue
-              echo "[delete] $old_asset"
-              gh release delete-asset rolling "$old_asset" -R "$REPO" --yes
+              if grep -qxF -- "$old_asset" <<< "$current_assets"; then
+                echo "[delete] $old_asset"
+                gh release delete-asset rolling "$old_asset" -R "$REPO" --yes
+              else
+                echo "[skip-delete] $old_asset not present on rolling"
+              fi
             done < ../work/to-delete.txt
 
             upload_list=()
@@ -308,7 +315,7 @@ jobs:
             assets=(*.pkg.tar.zst *.pkg.tar.zst.sig blackarts.db* blackarts.files*)
             gh release create rolling "${assets[@]}" \
               -R "$REPO" \
-              --target "${{ github.ref_name }}" \
+              --target main \
               --title "Blackarts Rolling Repository" \
               --notes "Prebuilt and supporting packages synced and signed into rolling."
           fi
