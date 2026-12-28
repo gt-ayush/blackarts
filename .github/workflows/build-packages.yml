@@ -45,28 +45,38 @@ jobs:
 
           mkdir -p /home/builder /tmp/pkgout
           cp -a /root/.gnupg /home/builder/.gnupg 2>/dev/null || true
-          chown -R builder:builder /home/builder /tmp/pkgout "$GITHUB_WORKSPACE/packages"
+          chown -R builder:builder /home/builder /tmp/pkgout
+          if [ -d "$GITHUB_WORKSPACE/packages" ]; then
+            chown -R builder:builder "$GITHUB_WORKSPACE/packages"
+          fi
 
       - name: Build only packages/ directories
+        id: build
         env:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
         run: |
           set -euo pipefail
           built=0
 
-          for pkgdir in "$GITHUB_WORKSPACE"/packages/*/; do
-            [ -f "${pkgdir}PKGBUILD" ] || continue
-            echo "=== Building $(basename "$pkgdir") ==="
-            su - builder -c "cd '$pkgdir' && HOME=/home/builder GNUPGHOME=/home/builder/.gnupg PKGDEST=/tmp/pkgout makepkg -s --sign --key '$GPG_FINGERPRINT' --noconfirm --noprogressbar"
-            built=$((built + 1))
-          done
+          if [ -d "$GITHUB_WORKSPACE/packages" ]; then
+            shopt -s nullglob
+            for pkgdir in "$GITHUB_WORKSPACE"/packages/*/; do
+              [ -f "${pkgdir}PKGBUILD" ] || continue
+              echo "=== Building $(basename "$pkgdir") ==="
+              su - builder -c "cd '$pkgdir' && HOME=/home/builder GNUPGHOME=/home/builder/.gnupg PKGDEST=/tmp/pkgout makepkg -s --sign --key '$GPG_FINGERPRINT' --noconfirm --noprogressbar"
+              built=$((built + 1))
+            done
+          fi
 
           if [ "$built" -eq 0 ]; then
             echo "No PKGBUILD directories found under packages/; nothing to publish."
+            echo "has_built=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "has_built=true" >> "$GITHUB_OUTPUT"
 
       - name: Sign, build DB, and upload to packages release
+        if: steps.build.outputs.has_built == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
