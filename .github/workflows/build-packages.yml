@@ -1,0 +1,119 @@
+name: Build Packages (packages/ only)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'packages/**'
+      - '.github/workflows/build-packages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-packages:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build and signing tools
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed base-devel git sudo gnupg tar zstd github-cli
+
+      - name: Import GPG key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+          GNUPGHOME: /root/.gnupg
+        run: |
+          set -euo pipefail
+          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+          printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          printf '%s:6:\n' "$GPG_FINGERPRINT" | gpg --batch --import-ownertrust
+
+      - name: Prepare builder user and keyring
+        run: |
+          set -euo pipefail
+          useradd -m -G wheel builder 2>/dev/null || true
+          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+
+          mkdir -p /home/builder /tmp/pkgout
+          cp -a /root/.gnupg /home/builder/.gnupg 2>/dev/null || true
+          chown -R builder:builder /home/builder /tmp/pkgout "$GITHUB_WORKSPACE/packages"
+
+      - name: Build only packages/ directories
+        env:
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          built=0
+
+          for pkgdir in "$GITHUB_WORKSPACE"/packages/*/; do
+            [ -f "${pkgdir}PKGBUILD" ] || continue
+            echo "=== Building $(basename "$pkgdir") ==="
+            su - builder -c "cd '$pkgdir' && HOME=/home/builder GNUPGHOME=/home/builder/.gnupg PKGDEST=/tmp/pkgout makepkg -s --sign --key '$GPG_FINGERPRINT' --noconfirm --noprogressbar"
+            built=$((built + 1))
+          done
+
+          if [ "$built" -eq 0 ]; then
+            echo "No PKGBUILD directories found under packages/; nothing to publish."
+            exit 0
+          fi
+
+      - name: Sign, build DB, and upload to packages release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+          GNUPGHOME: /root/.gnupg
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: packages-rolling
+        run: |
+          set -euo pipefail
+          mkdir -p work/out
+          mv /tmp/pkgout/*.pkg.tar.zst work/out/
+          cd work/out
+
+          shopt -s nullglob
+          pkgs=(*.pkg.tar.zst)
+          [ ${#pkgs[@]} -gt 0 ] || { echo "::error::No built packages in work/out"; exit 1; }
+
+          for pkg in "${pkgs[@]}"; do
+            gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
+          done
+
+          repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
+
+          rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
+          cp blackarts.db.tar.gz blackarts.db
+          [ -f blackarts.db.tar.gz.sig ] && cp blackarts.db.tar.gz.sig blackarts.db.sig
+          [ -f blackarts.files.tar.gz ] && cp blackarts.files.tar.gz blackarts.files
+          [ -f blackarts.files.tar.gz.sig ] && cp blackarts.files.tar.gz.sig blackarts.files.sig
+
+          assets=(
+            *.pkg.tar.zst
+            *.pkg.tar.zst.sig
+            blackarts.db
+            blackarts.db.sig
+            blackarts.db.tar.gz
+            blackarts.db.tar.gz.sig
+            blackarts.files
+            blackarts.files.sig
+            blackarts.files.tar.gz
+            blackarts.files.tar.gz.sig
+          )
+
+          if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" -R "$REPO" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              -R "$REPO" \
+              --target "${{ github.ref_name }}" \
+              --title "Blackarts Packages (packages/)" \
+              --notes "Packages built directly from packages/ in gt-ayush/blackarts."
+          fi
