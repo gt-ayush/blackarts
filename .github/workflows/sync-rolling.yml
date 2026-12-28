@@ -32,6 +32,8 @@ jobs:
           : > work/new-packages.txt
 
           rolling_assets="$(gh release view rolling -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          echo "Existing rolling assets:"
+          printf '  %s\n' ${rolling_assets:-<none>}
 
           while IFS= read -r repo_url || [ -n "$repo_url" ]; do
             repo_url="${repo_url%$'\r'}"
@@ -43,18 +45,23 @@ jobs:
             repo_path="${repo_url#https://github.com/}"
             repo_path="${repo_path%.git}"
 
-            assets="$(gh api "repos/${repo_path}/releases" --paginate --jq '.[].assets[].name' 2>/dev/null || true)"
-            while IFS= read -r asset; do
+            # Skip drafts; pull tag + asset pairs so downloads are deterministic
+            pairs="$(gh api "repos/${repo_path}/releases" --paginate --jq '.[] | select(.draft == false) | .tag_name as $t | .assets[]? | "\($t)\t\(.name)"' 2>/dev/null || true)"
+            echo "Release assets in ${repo_path}:"
+            printf '  %s\n' ${pairs:-<none>}
+
+            while IFS=$'\t' read -r tag asset; do
               [ -n "$asset" ] || continue
               case "$asset" in
                 *.pkg.tar.zst)
                   case "$asset" in *-debug-*.pkg.tar.zst) continue ;; esac
                   if ! grep -qxF -- "$asset" <<< "$rolling_assets"; then
-                    printf '%s\t%s\n' "$repo_path" "$asset" >> work/new-packages.txt
+                    printf '%s\t%s\t%s\n' "$repo_path" "$tag" "$asset" >> work/new-packages.txt
+                    echo "::notice::New package: $asset ($repo_path @ $tag)"
                   fi
                   ;;
               esac
-            done <<< "$assets"
+            done <<< "$pairs"
           done < external.repos
 
           if [ ! -s work/new-packages.txt ]; then
@@ -74,10 +81,21 @@ jobs:
           gh release download rolling -R "${GITHUB_REPOSITORY}" --pattern 'blackarts.db.tar.gz' --dir output --clobber 2>/dev/null || true
           gh release download rolling -R "${GITHUB_REPOSITORY}" --pattern 'blackarts.files.tar.gz' --dir output --clobber 2>/dev/null || true
 
-          while IFS=$'\t' read -r repo_path asset; do
+          downloaded=0
+          while IFS=$'\t' read -r repo_path tag asset; do
             [ -n "$asset" ] || continue
-            gh release download -R "$repo_path" --pattern "$asset" --dir output --clobber
+            echo "[download] ${repo_path} tag=${tag} asset=${asset}"
+            if gh release download "$tag" -R "$repo_path" --pattern "$asset" --dir output --clobber; then
+              downloaded=$((downloaded + 1))
+            else
+              echo "::warning::Failed to download $asset from $repo_path ($tag)"
+            fi
           done < work/new-packages.txt
+
+          if [ "$downloaded" -eq 0 ]; then
+            echo "::error::No new packages could be downloaded."
+            exit 1
+          fi
 
       - name: Import GPG key, sign packages, and update DB
         if: steps.check.outputs.has_new == 'true'
