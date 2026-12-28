@@ -70,6 +70,7 @@ jobs:
         id: build
         env:
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+          GNUPGHOME: /root/.gnupg
         run: |
           set -euo pipefail
           built=0
@@ -92,7 +93,7 @@ jobs:
 
           shopt -s nullglob
           for pkg in /tmp/pkgout/*.pkg.tar.zst; do
-            gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
+            [ -f "${pkg}.sig" ] || gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
             mv "$pkg" "${pkg}.sig" "$GITHUB_WORKSPACE/work/pkgout/"
           done
 
