@@ -1,0 +1,170 @@
+name: Sync Rolling Repository from Component Repos
+
+on:
+  schedule:
+    # Daily check for new component package versions
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          pacman -Sy --noconfirm --needed gnupg tar zstd github-cli curl
+
+      - name: Check component repos for new package versions
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p work
+          : > work/new-packages.txt
+
+          # Asset names already published in the rolling release
+          rolling_assets="$(gh release view rolling --jq '.assets[].name' 2>/dev/null || true)"
+
+          while IFS= read -r repo_url; do
+            [ -n "$repo_url" ] || continue
+            # https://github.com/gt-ayush/blackarts-branding.git -> gt-ayush/blackarts-branding
+            repo_path="${repo_url#https://github.com/}"
+            repo_path="${repo_path%.git}"
+
+            assets="$(gh release view "$repo_path" --jq '.assets[].name' 2>/dev/null || true)"
+
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              case "$asset" in
+                *.pkg.tar.zst)
+                  # Only consider packages not already in the rolling release
+                  if ! grep -qx -- "$asset" <<< "$rolling_assets"; then
+                    printf '%s\t%s\n' "$repo_path" "$asset" >> work/new-packages.txt
+                    echo "::notice::New package version: $asset (from $repo_path)"
+                  fi
+                  ;;
+              esac
+            done <<< "$assets"
+          done < external.repos
+
+          if [ ! -s work/new-packages.txt ]; then
+            echo "All component packages already present in rolling release. Nothing to do."
+            echo "has_new=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "has_new=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download new packages + existing rolling database
+        if: steps.check.outputs.has_new == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p output
+
+          # Existing repo database — repo-add updates it in place, keeping old entries
+          gh release download rolling \
+            --pattern 'blackarts.db.tar.gz' \
+            --pattern 'blackarts.files.tar.gz' \
+            --dir output \
+            --clobber 2>/dev/null || echo "No existing rolling release/database yet (first run)"
+
+          # Download ONLY new component packages (never re-download unchanged ones)
+          while IFS=$'\t' read -r repo_path asset; do
+            [ -n "$asset" ] || continue
+            echo "[download] $asset from $repo_path"
+            gh release download "$repo_path" --pattern "$asset" --dir output --clobber
+          done < work/new-packages.txt
+
+      - name: Import GPG signing key
+        if: steps.check.outputs.has_new == 'true'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+        run: |
+          mkdir -p /root/.gnupg && chmod 700 /root/.gnupg
+          echo "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          echo "${GPG_FINGERPRINT}:6:" | gpg --batch --import-ownertrust
+
+      - name: Sign new packages and update repository database
+        if: steps.check.outputs.has_new == 'true'
+        env:
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          cd output
+
+          # Layer 1: detached signature for each new package
+          for pkg in *.pkg.tar.zst; do
+            [ -f "$pkg" ] || continue
+            gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
+          done
+
+          # Layer 2: signed repo database (repo-add preserves existing entries)
+          repo-add --sign --key "$GPG_FINGERPRINT" blackarts.db.tar.gz ./*.pkg.tar.zst
+
+      - name: Create plain-file copies for GitHub Releases
+        if: steps.check.outputs.has_new == 'true'
+        run: |
+          cd output
+          rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
+          cp blackarts.db.tar.gz blackarts.db
+          cp blackarts.db.tar.gz.sig blackarts.db.sig
+          cp blackarts.files.tar.gz blackarts.files 2>/dev/null || true
+          cp blackarts.files.tar.gz.sig blackarts.files.sig 2>/dev/null || true
+
+      - name: Publish to GitHub Release 'rolling'
+        if: steps.check.outputs.has_new == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd output
+
+          ASSETS=(
+            *.pkg.tar.zst
+            *.pkg.tar.zst.sig
+            blackarts.db
+            blackarts.db.sig
+            blackarts.db.tar.gz
+            blackarts.db.tar.gz.sig
+            blackarts.files
+            blackarts.files.sig
+            blackarts.files.tar.gz
+            blackarts.files.tar.gz.sig
+          )
+
+          EXISTING=()
+          for f in "${ASSETS[@]}"; do
+            [ -f "$f" ] && EXISTING+=("$f")
+          done
+
+          if [ ${#EXISTING[@]} -eq 0 ]; then
+            echo "No files to upload."
+            exit 0
+          fi
+
+          if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
+            echo "Updating existing 'rolling' release..."
+            gh release upload rolling "${EXISTING[@]}" -R "$REPO" --clobber
+          else
+            echo "Creating new 'rolling' release..."
+            gh release create rolling "${EXISTING[@]}" \
+              -R "$REPO" \
+              --target main \
+              --title "Blackarts Rolling Repository" \
+              --notes "Rolling package repository for Blackarts Linux. Synced automatically from component repos."
+          fi
