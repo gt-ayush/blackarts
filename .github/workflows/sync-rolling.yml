@@ -1,4 +1,28 @@
-- name: Check component repos for new package versions
+name: Sync Rolling Repository from Component Repos
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed gnupg tar zstd github-cli curl
+
+      - name: Check component repos for new package versions
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -10,10 +34,12 @@
           rolling_assets="$(gh release view rolling -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' 2>/dev/null || true)"
           echo "Existing rolling assets: ${rolling_assets:-<none>}"
 
-          while IFS= read -r repo_url; do
+          while IFS= read -r repo_url || [ -n "$repo_url" ]; do
+            repo_url="${repo_url%$'\r'}"
+            repo_url="${repo_url#"${repo_url%%[![:space:]]*}"}"
             repo_url="${repo_url%"${repo_url##*[![:space:]]}"}"
             [ -n "$repo_url" ] || continue
-            case "$repo_url" in '#'* ) continue ;; esac
+            case "$repo_url" in '#'*) continue ;; esac
 
             repo_path="${repo_url#https://github.com/}"
             repo_path="${repo_path%.git}"
@@ -42,3 +68,88 @@
           fi
 
           echo "has_new=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download new packages and existing DB
+        if: steps.check.outputs.has_new == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p output
+
+          gh release download rolling -R "${GITHUB_REPOSITORY}" --pattern 'blackarts.db.tar.gz' --dir output --clobber 2>/dev/null || true
+          gh release download rolling -R "${GITHUB_REPOSITORY}" --pattern 'blackarts.files.tar.gz' --dir output --clobber 2>/dev/null || true
+
+          while IFS=$'\t' read -r repo_path asset; do
+            [ -n "$asset" ] || continue
+            echo "[download] $asset from $repo_path"
+            gh release download -R "$repo_path" --pattern "$asset" --dir output --clobber
+          done < work/new-packages.txt
+
+      - name: Inject GPG signing key
+        if: steps.check.outputs.has_new == 'true'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          mkdir -p /root/.gnupg && chmod 700 /root/.gnupg
+          printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          printf '%s:6:\n' "$GPG_FINGERPRINT" | gpg --batch --import-ownertrust
+
+      - name: Sign packages, update DB, and copy plain files
+        if: steps.check.outputs.has_new == 'true'
+        env:
+          GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          cd output
+
+          shopt -s nullglob
+          pkgs=(*.pkg.tar.zst)
+          [ ${#pkgs[@]} -gt 0 ] || { echo "::error::No packages to sign"; exit 1; }
+
+          for pkg in "${pkgs[@]}"; do
+            gpg --batch --yes --detach-sign --local-user "$GPG_FINGERPRINT" "$pkg"
+          done
+
+          repo-add --sign --files --key "$GPG_FINGERPRINT" blackarts.db.tar.gz "${pkgs[@]}"
+
+          rm -f blackarts.db blackarts.db.sig blackarts.files blackarts.files.sig
+          cp blackarts.db.tar.gz blackarts.db
+          [ -f blackarts.db.tar.gz.sig ] && cp blackarts.db.tar.gz.sig blackarts.db.sig
+          [ -f blackarts.files.tar.gz ] && cp blackarts.files.tar.gz blackarts.files
+          [ -f blackarts.files.tar.gz.sig ] && cp blackarts.files.tar.gz.sig blackarts.files.sig
+
+      - name: Publish to rolling release
+        if: steps.check.outputs.has_new == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd output
+
+          shopt -s nullglob
+          assets=(
+            *.pkg.tar.zst
+            *.pkg.tar.zst.sig
+            blackarts.db
+            blackarts.db.sig
+            blackarts.db.tar.gz
+            blackarts.db.tar.gz.sig
+            blackarts.files
+            blackarts.files.sig
+            blackarts.files.tar.gz
+            blackarts.files.tar.gz.sig
+          )
+
+          if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
+            gh release upload rolling "${assets[@]}" -R "$REPO" --clobber
+          else
+            gh release create rolling "${assets[@]}" \
+              -R "$REPO" \
+              --target "${{ github.ref_name }}" \
+              --title "Blackarts Rolling Repository" \
+              --notes "Rolling package repository synced from component repos."
+          fi
