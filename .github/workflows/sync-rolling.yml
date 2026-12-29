@@ -55,9 +55,21 @@ jobs:
               repo_path="${repo_url#https://github.com/}"
               repo_path="${repo_path%.git}"
 
-              pairs="$(gh api "repos/${repo_path}/releases" --paginate --jq '.[] | select(.draft == false) | .tag_name as $t | .assets[]? | "\($t)\t\(.name)"' 2>/dev/null || true)"
+              # Prefer the latest non-draft, non-prerelease release; fall back to newest release if needed.
+              latest_json="$(gh api "repos/${repo_path}/releases/latest" 2>/dev/null || true)"
+              if [ -n "$latest_json" ]; then
+                pairs="$(printf '%s' "$latest_json" | jq -r '.tag_name as $t | .assets[]? | "\($t)\t\(.name)"')"
+              else
+                pairs="$(gh api "repos/${repo_path}/releases" --jq '
+                  [.[] | select(.draft == false)]
+                  | sort_by(.published_at // .created_at)
+                  | last // empty
+                  | .tag_name as $t | .assets[]? | "\($t)\t\(.name)"
+                ' 2>/dev/null || true)"
+              fi
+
               while IFS=$'\t' read -r tag asset; do
-                [ -n "$asset" ] || continue
+                [ -n "${asset:-}" ] || continue
                 case "$asset" in
                   *.pkg.tar.zst)
                     case "$asset" in *-debug-*.pkg.tar.zst) continue ;; esac
@@ -81,6 +93,7 @@ jobs:
 
       - name: Stage candidates, prune older and removed packages, and detect changes
         id: plan
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -121,29 +134,12 @@ jobs:
             done < <(bash -c 'source "$1"; printf "%s\n" "${pkgname[@]}"' _ "$pkgbuild")
           done
 
-          if [ -s work/external-packages.txt ]; then
-            while IFS=$'\t' read -r _repo _tag asset ext_pkg; do
-              if [ -n "${ext_pkg:-}" ]; then
-                allowed_pkgs["$ext_pkg"]=1
-              elif [ -n "${asset:-}" ]; then
-                ext_base="${asset%.pkg.tar.zst}"
-                ext_rest="${ext_base%-*}"
-                ext_rest="${ext_rest%-*}"
-                ext_rest="${ext_rest%-*}"
-                [ -n "$ext_rest" ] && allowed_pkgs["$ext_rest"]=1
-              fi
-            done < work/external-packages.txt
-          fi
-
-          cd output
-          shopt -s nullglob
-
           parse_pkgname() {
             local fname="$1"
             local base="${fname%.pkg.tar.zst}"
-            local rest="${base%-*}"
-            rest="${rest%-*}"
-            rest="${rest%-*}"
+            local rest="${base%-*}" # drop arch
+            rest="${rest%-*}"        # drop pkgrel
+            rest="${rest%-*}"        # drop pkgver
             printf '%s\n' "$rest"
           }
 
@@ -157,8 +153,19 @@ jobs:
             printf '%s-%s\n' "$pkgver" "$pkgrel"
           }
 
+          cd output
+          shopt -s nullglob
+          pkgs=(*.pkg.tar.zst)
+          [ ${#pkgs[@]} -gt 0 ] || { echo "::error::No .pkg.tar.zst candidates staged in output/"; exit 1; }
+
+          for pkg in "${pkgs[@]}"; do
+            pkgname="$(parse_pkgname "$pkg")"
+            [ -n "$pkgname" ] && allowed_pkgs["$pkgname"]=1
+          done
+
           if [ "$local_count" -gt 0 ]; then
-            for pkg in *.pkg.tar.zst; do
+            for pkg in "${pkgs[@]}"; do
+              [ -e "$pkg" ] || continue
               pkgname="$(parse_pkgname "$pkg")"
               if [ -z "${allowed_pkgs[$pkgname]:-}" ]; then
                 echo "[prune] Removing orphaned package: $pkg"
@@ -176,19 +183,27 @@ jobs:
 
             prev="${latest_pkg[$pkgname]:-}"
             if [ -z "$prev" ]; then
-              latest_pkg[$pkgname]="$pkg"
+              latest_pkg["$pkgname"]="$pkg"
             else
               prev_ver="$(parse_ver "$prev")"
-              if [ "$(vercmp "$ver" "$prev_ver")" -gt 0 ]; then
-                latest_pkg[$pkgname]="$pkg"
+              cmp="$(vercmp "$ver" "$prev_ver" || echo 0)"
+              if [ "$cmp" -gt 0 ]; then
+                latest_pkg["$pkgname"]="$pkg"
               fi
             fi
           done
 
+          [ ${#latest_pkg[@]} -gt 0 ] || { echo "::error::latest_pkg map is empty; aborting prune."; exit 1; }
+
           for pkg in *.pkg.tar.zst; do
             pkgname="$(parse_pkgname "$pkg")"
-            if [ "${latest_pkg[$pkgname]:-}" != "$pkg" ]; then
-              echo "[prune] Dropping older candidate: $pkg"
+            keep="${latest_pkg[$pkgname]:-}"
+            if [ -z "$keep" ]; then
+              echo "::error::Missing latest candidate for $pkgname ($pkg)"
+              exit 1
+            fi
+            if [ "$keep" != "$pkg" ]; then
+              echo "[prune] Dropping older candidate: $pkg (keeping $keep)"
               rm -f "$pkg" "${pkg}.sig"
             fi
           done
@@ -229,6 +244,7 @@ jobs:
 
       - name: Sign new packages and rebuild DB only when changed
         if: steps.plan.outputs.changed == 'true'
+        shell: bash
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_FINGERPRINT: ${{ secrets.GPG_FINGERPRINT }}
@@ -271,6 +287,7 @@ jobs:
 
       - name: Apply delta to rolling release
         if: steps.plan.outputs.changed == 'true'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
