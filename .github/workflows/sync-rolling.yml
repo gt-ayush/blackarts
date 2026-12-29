@@ -27,7 +27,7 @@ jobs:
           set -euo pipefail
           pacman -Syu --noconfirm --needed gnupg tar zstd unzip curl jq github-cli
 
-      - name: Check external releases, local artifact, and current rolling state
+      - name: Check local artifact and current rolling state
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -37,47 +37,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work
-          : > work/external-packages.txt
           : > work/rolling-assets.txt
 
           if gh release view rolling -R "$REPO" >/dev/null 2>&1; then
             gh release view rolling -R "$REPO" --json assets --jq '.assets[].name' > work/rolling-assets.txt
-          fi
-
-          if [ -f external.repos ]; then
-            while IFS= read -r repo_url || [ -n "$repo_url" ]; do
-              repo_url="${repo_url%$'\r'}"
-              repo_url="${repo_url#"${repo_url%%[![:space:]]*}"}"
-              repo_url="${repo_url%"${repo_url##*[![:space:]]}"}"
-              [ -n "$repo_url" ] || continue
-              case "$repo_url" in '#'*) continue ;; esac
-
-              repo_path="${repo_url#https://github.com/}"
-              repo_path="${repo_path%.git}"
-
-              # Prefer the latest non-draft, non-prerelease release; fall back to newest release if needed.
-              latest_json="$(gh api "repos/${repo_path}/releases/latest" 2>/dev/null || true)"
-              if [ -n "$latest_json" ]; then
-                pairs="$(printf '%s' "$latest_json" | jq -r '.tag_name as $t | .assets[]? | "\($t)\t\(.name)"')"
-              else
-                pairs="$(gh api "repos/${repo_path}/releases" --jq '
-                  [.[] | select(.draft == false)]
-                  | sort_by(.published_at // .created_at)
-                  | last // empty
-                  | .tag_name as $t | .assets[]? | "\($t)\t\(.name)"
-                ' 2>/dev/null || true)"
-              fi
-
-              while IFS=$'\t' read -r tag asset; do
-                [ -n "${asset:-}" ] || continue
-                case "$asset" in
-                  *.pkg.tar.zst)
-                    case "$asset" in *-debug-*.pkg.tar.zst) continue ;; esac
-                    printf '%s\t%s\t%s\n' "$repo_path" "$tag" "$asset" >> work/external-packages.txt
-                    ;;
-                esac
-              done <<< "$pairs"
-            done < external.repos
           fi
 
           artifact_id=""
@@ -105,17 +68,6 @@ jobs:
           if [ -s work/rolling-assets.txt ]; then
             gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst' --dir output --clobber 2>/dev/null || true
             gh release download rolling -R "$REPO" --pattern '*.pkg.tar.zst.sig' --dir output --clobber 2>/dev/null || true
-          fi
-
-          if [ -s work/external-packages.txt ]; then
-            while IFS=$'\t' read -r repo_path tag asset _rest; do
-              [ -n "${asset:-}" ] || continue
-              if gh release download "$tag" -R "$repo_path" --pattern "$asset" --dir output --clobber; then
-                gh release download "$tag" -R "$repo_path" --pattern "${asset}.sig" --dir output --clobber 2>/dev/null || true
-              else
-                echo "::warning::Failed to download $asset from $repo_path ($tag)"
-              fi
-            done < work/external-packages.txt
           fi
 
           if [ -n "${ARTIFACT_ID:-}" ]; then

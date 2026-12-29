@@ -1,5 +1,5 @@
 pkgname=blackarts-keyring
-pkgver=20261229
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Blackarts rolling repository GPG keyring"
 arch=('any')
